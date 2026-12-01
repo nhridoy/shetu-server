@@ -26,6 +26,7 @@ var tableFields = map[string][]string{
 	"snippets":              {"description", "tags"},
 	"identities":            {},
 	"storage_accounts":      {},
+	"proxies":               {},
 	"workspaces":            {},
 	"presets":               {},
 	"port_forwards":         {"host_id", "mode"},

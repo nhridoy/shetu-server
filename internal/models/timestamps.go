@@ -57,6 +57,7 @@ func MigrateTimestamps(db *gorm.DB) error {
 		"snippets":              {"created_at", "updated_at", "deleted_at"},
 		"identities":            {"created_at", "updated_at", "deleted_at"},
 		"storage_accounts":      {"created_at", "updated_at", "deleted_at"},
+		"proxies":               {"created_at", "updated_at", "deleted_at"},
 		"workspaces":            {"created_at", "updated_at", "deleted_at"},
 		"presets":               {"created_at", "updated_at", "deleted_at"},
 		"port_forwards":         {"created_at", "updated_at", "deleted_at"},

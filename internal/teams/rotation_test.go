@@ -229,3 +229,28 @@ func TestRotationCoversStorageAccounts(t *testing.T) {
 		t.Fatalf("rotationRecord storage_accounts: %v %v", record, err)
 	}
 }
+
+func TestRotationCoversProxies(t *testing.T) {
+	db, err := gorm.Open(gormsqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := models.AutoMigrate(db); err != nil {
+		t.Fatal(err)
+	}
+	vaultID, id := uuid.New(), uuid.New()
+	if err := db.Create(&models.Proxy{ID: id, VaultID: vaultID, Name: "corp", Revision: 1, Data: "x"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	inventory, err := rotationInventory(db, vaultID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := inventory[rotationRowKey("proxies", id)]; !ok {
+		t.Fatalf("proxies missing from rotation inventory: %v", inventory)
+	}
+	record, err := rotationRecord(db, "proxies", id)
+	if err != nil || record["name"] != "corp" {
+		t.Fatalf("rotationRecord proxies: %v %v", record, err)
+	}
+}

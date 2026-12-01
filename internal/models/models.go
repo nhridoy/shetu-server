@@ -33,6 +33,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&Snippet{},
 		&Identity{},
 		&StorageAccount{},
+		&Proxy{},
 		&Workspace{},
 		&Preset{},
 		&PortForward{},

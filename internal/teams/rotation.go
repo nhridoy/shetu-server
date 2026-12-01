@@ -18,7 +18,7 @@ import (
 
 var errRotationConflict = errors.New("rotation state or snapshot changed")
 var errRotationInvalid = errors.New("invalid rotation payload")
-var rotationTables = []string{"groups", "hosts", "keys", "snippets", "identities", "storage_accounts", "workspaces", "presets", "port_forwards"}
+var rotationTables = []string{"groups", "hosts", "keys", "snippets", "identities", "storage_accounts", "proxies", "workspaces", "presets", "port_forwards"}
 
 type rotationRow struct {
 	Table    string    `json:"table"`
@@ -130,6 +130,8 @@ func rotationRecord(tx *gorm.DB, table string, id uuid.UUID) (map[string]any, er
 		model = &models.Identity{}
 	case "storage_accounts":
 		model = &models.StorageAccount{}
+	case "proxies":
+		model = &models.Proxy{}
 	case "workspaces":
 		model = &models.Workspace{}
 	case "presets":

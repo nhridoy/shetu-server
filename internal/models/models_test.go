@@ -59,6 +59,7 @@ func TestAutoMigrate(t *testing.T) {
 		"snippets":         false,
 		"identities":       false,
 		"storage_accounts": false,
+		"proxies":          false,
 	}
 
 	for _, table := range tables {

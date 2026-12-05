@@ -25,6 +25,7 @@ func TestEverySavedRecordTypePushesAndPulls(t *testing.T) {
 		{"snippets", uuid.New(), nil},
 		{"identities", uuid.New(), nil},
 		{"storage_accounts", uuid.New(), nil},
+		{"proxies", uuid.New(), nil},
 		{"workspaces", uuid.New(), nil},
 		{"presets", uuid.New(), nil},
 		{"hosts", hostID, map[string]any{"auth_type": "password", "tags": "[]"}},

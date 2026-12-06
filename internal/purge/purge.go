@@ -85,7 +85,7 @@ func purgeUser(tx *gorm.DB, userID uuid.UUID, now time.Time) (bool, error) {
 		if err := deleteVaults(tx, teamVaults); err != nil {
 			return false, err
 		}
-		for _, m := range []any{&models.VaultKeyEnvelope{}, &models.TeamMember{}, &models.TeamInvite{}} {
+		for _, m := range []any{&models.VaultKeyEnvelope{}, &models.TeamMember{}, &models.TeamInvite{}, &models.TeamAuditEvent{}} {
 			if err := tx.Where("team_id IN ?", ownedTeams).Delete(m).Error; err != nil {
 				return false, err
 			}
@@ -169,6 +169,9 @@ func RunPurgeLoop(ctx context.Context, db *gorm.DB, every time.Duration) {
 		if _, err := PurgeOldSecurityEvents(db, time.Now()); err != nil {
 			slog.Error("security event cleanup failed", "error", err)
 		}
+		if _, err := PurgeOldTeamAuditEvents(db, time.Now()); err != nil {
+			slog.Error("team audit cleanup failed", "error", err)
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -183,5 +186,14 @@ const securityEventRetention = 90 * 24 * time.Hour
 // PurgeOldSecurityEvents deletes security events older than the retention period.
 func PurgeOldSecurityEvents(db *gorm.DB, now time.Time) (int64, error) {
 	res := db.Where("created_at < ?", now.Add(-securityEventRetention)).Delete(&models.SecurityEvent{})
+	return res.RowsAffected, res.Error
+}
+
+// teamAuditRetention is how long a team's audit log is kept.
+const teamAuditRetention = 365 * 24 * time.Hour
+
+// PurgeOldTeamAuditEvents deletes team audit entries older than the retention period.
+func PurgeOldTeamAuditEvents(db *gorm.DB, now time.Time) (int64, error) {
+	res := db.Where("created_at < ?", now.Add(-teamAuditRetention)).Delete(&models.TeamAuditEvent{})
 	return res.RowsAffected, res.Error
 }

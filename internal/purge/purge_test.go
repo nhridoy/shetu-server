@@ -118,6 +118,8 @@ func seedRichUser(t *testing.T, db *gorm.DB, at time.Time) seeded {
 		envelope(s.sharedVault, s.ownedTeam, s.otherMember),
 		&models.TeamInvite{ID: uuid.New(), TeamID: s.ownedTeam, RecipientUserID: uuid.New(), RecipientEmail: "invitee@example.com", Role: "member", State: "pending", InviterUserID: s.user},
 		&models.TeamSyncOperation{UserID: s.user, OperationID: uuid.New(), Outcome: "{}"},
+		&models.TeamAuditEvent{TeamID: s.ownedTeam, ActorID: s.user, Action: "team_created"},
+		&models.TeamAuditEvent{TeamID: s.thirdTeam, ActorID: s.user, Action: "invite_accepted"},
 
 		// Third party's team the user belongs to.
 		&models.Team{ID: s.thirdTeam, OwnerID: s.thirdOwner, Name: "third"},
@@ -196,6 +198,7 @@ func TestPurgeRemovesEverything(t *testing.T) {
 		{"team_members", "user_id = ? OR team_id = ?", []any{s.user, s.ownedTeam}},
 		{"team_invites", "team_id = ? OR recipient_user_id = ? OR inviter_user_id = ? OR recipient_email = ?", []any{s.ownedTeam, s.user, s.user, goneEmail}},
 		{"vault_key_envelopes", "recipient_user_id = ? OR team_id = ? OR vault_id IN ?", []any{s.user, s.ownedTeam, gone}},
+		{"team_audit_events", "team_id = ?", []any{s.ownedTeam}},
 	}
 	for _, table := range vaultTables {
 		checks = append(checks, check{table, "vault_id IN ?", []any{gone}})
@@ -222,6 +225,10 @@ func TestPurgeRemovesEverything(t *testing.T) {
 	}
 	if count(t, db, "teams", "id = ?", s.thirdTeam) != 1 {
 		t.Error("third-party team was deleted")
+	}
+	// The third party's history keeps what the purged user did there.
+	if count(t, db, "team_audit_events", "team_id = ? AND actor_id = ?", s.thirdTeam, s.user) != 1 {
+		t.Error("third-party team audit entry was deleted")
 	}
 	if count(t, db, "team_members", "team_id = ? AND user_id = ? AND state = ?", s.thirdTeam, s.thirdOwner, "active") != 1 {
 		t.Error("third-party team owner membership was touched")
@@ -444,6 +451,23 @@ func TestPurgeOldSecurityEvents(t *testing.T) {
 	}
 	var left int64
 	db.Model(&models.SecurityEvent{}).Where("user_id = ?", uid).Count(&left)
+	if left != 1 {
+		t.Fatalf("left %d, want 1", left)
+	}
+}
+
+func TestPurgeOldTeamAuditEvents(t *testing.T) {
+	db := openDB(t)
+	team := uuid.New()
+	now := time.Now()
+	db.Create(&models.TeamAuditEvent{TeamID: team, ActorID: uuid.New(), Action: "team_renamed", CreatedAt: now.Add(-366 * 24 * time.Hour)})
+	db.Create(&models.TeamAuditEvent{TeamID: team, ActorID: uuid.New(), Action: "team_renamed", CreatedAt: now.Add(-10 * 24 * time.Hour)})
+	n, err := PurgeOldTeamAuditEvents(db, now)
+	if err != nil || n != 1 {
+		t.Fatalf("purged %d, %v; want 1", n, err)
+	}
+	var left int64
+	db.Model(&models.TeamAuditEvent{}).Where("team_id = ?", team).Count(&left)
 	if left != 1 {
 		t.Fatalf("left %d, want 1", left)
 	}

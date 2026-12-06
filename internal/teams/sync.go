@@ -3,6 +3,7 @@ package teams
 import (
 	"encoding/json"
 	"errors"
+	"github.com/nhridoy/shetu-server/internal/audit"
 	"github.com/nhridoy/shetu-server/internal/live"
 	"net/http"
 	"strings"
@@ -190,6 +191,8 @@ func applyTeamSyncMutation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOpera
 		return value, value != "" && len(value) <= 120
 	}
 	now := models.CanonicalUTCMillis(time.Now())
+	// The audit entry for an applied change, written in the same transaction.
+	var event *models.TeamAuditEvent
 	switch operation.Type {
 	case "team.create":
 		id, ok := readID("team_id")
@@ -208,6 +211,7 @@ func applyTeamSyncMutation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOpera
 		if err := tx.Create(&member).Error; err != nil {
 			return "could not create owner membership", "INTERNAL_ERROR"
 		}
+		event = &models.TeamAuditEvent{TeamID: id, Action: audit.TeamCreated}
 	case "team.rename":
 		id, ok := readID("team_id")
 		name, nameOK := readName()
@@ -224,6 +228,7 @@ func applyTeamSyncMutation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOpera
 		if err := tx.Model(&models.Team{}).Where("id = ? AND deleted_at IS NULL", id).Updates(map[string]any{"name": name, "updated_at": now}).Error; err != nil {
 			return "could not rename team", "INTERNAL_ERROR"
 		}
+		event = &models.TeamAuditEvent{TeamID: id, Action: audit.TeamRenamed, Detail: name}
 	case "team.delete":
 		id, ok := readID("team_id")
 		if !ok {
@@ -270,6 +275,7 @@ func applyTeamSyncMutation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOpera
 			if err := tx.Model(&member).Updates(map[string]any{"role": role, "updated_at": now}).Error; err != nil {
 				return "could not change member role", "INTERNAL_ERROR"
 			}
+			event = &models.TeamAuditEvent{TeamID: teamID, Action: audit.MemberRoleChanged, SubjectUserID: &userID, Detail: role}
 		} else {
 			allowed := actorRole == "owner" || (actorRole == "admin" && member.Role == "member") || (actor == userID && member.Role != "owner")
 			if !allowed || member.Role == "owner" {
@@ -278,6 +284,7 @@ func applyTeamSyncMutation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOpera
 			if err := RemoveMemberTx(tx, teamID, userID, now); err != nil {
 				return "could not remove member", "INTERNAL_ERROR"
 			}
+			event = removalEvent(teamID, actor, userID)
 		}
 	case "vault.rename", "vault.delete":
 		vaultID, ok := readID("vault_id")
@@ -314,8 +321,11 @@ func applyTeamSyncMutation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOpera
 			if err := tx.Create(&models.SyncChange{VaultID: vaultID, TableName: "vaults", RecordID: vaultID, Envelope: string(encoded)}).Error; err != nil {
 				return "could not publish vault rename", "INTERNAL_ERROR"
 			}
+			event = &models.TeamAuditEvent{TeamID: *vault.TeamID, Action: audit.VaultRenamed, VaultID: &vaultID}
 		} else if err := tx.Model(&vault).Updates(map[string]any{"deleted_at": now, "updated_at": now}).Error; err != nil {
 			return "could not delete shared vault", "INTERNAL_ERROR"
+		} else {
+			event = &models.TeamAuditEvent{TeamID: *vault.TeamID, Action: audit.VaultDeleted, VaultID: &vaultID}
 		}
 	case "vault.create":
 		vaultID, vaultOK := readID("vault_id")
@@ -372,6 +382,7 @@ func applyTeamSyncMutation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOpera
 				return "could not store key envelope", "INTERNAL_ERROR"
 			}
 		}
+		event = &models.TeamAuditEvent{TeamID: teamID, Action: audit.VaultCreated, VaultID: &vaultID}
 	case "invite.create":
 		teamID, ok := readID("team_id")
 		var email, requestedRole, fingerprint string
@@ -460,6 +471,7 @@ func applyTeamSyncMutation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOpera
 				return "could not store invitation envelope", "INTERNAL_ERROR"
 			}
 		}
+		event = &models.TeamAuditEvent{TeamID: teamID, Action: audit.InviteSent, SubjectUserID: &recipient.ID, Detail: requestedRole}
 	case "invite.accept", "invite.decline":
 		inviteID, ok := readID("invite_id")
 		if !ok {
@@ -511,6 +523,7 @@ func applyTeamSyncMutation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOpera
 			if tx.Model(&invite).Updates(map[string]any{"state": "accepted", "updated_at": now}).Error != nil {
 				return "could not accept invitation", "INTERNAL_ERROR"
 			}
+			event = &models.TeamAuditEvent{TeamID: invite.TeamID, Action: audit.InviteAccepted}
 		} else {
 			if tx.Model(&invite).Updates(map[string]any{"state": "declined", "updated_at": now}).Error != nil {
 				return "could not decline invitation", "INTERNAL_ERROR"
@@ -518,13 +531,28 @@ func applyTeamSyncMutation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOpera
 			if tx.Where("team_id = ? AND recipient_user_id = ?", invite.TeamID, actor).Delete(&models.VaultKeyEnvelope{}).Error != nil {
 				return "could not discard invitation key", "INTERNAL_ERROR"
 			}
+			event = &models.TeamAuditEvent{TeamID: invite.TeamID, Action: audit.InviteDeclined}
 		}
 	case "vault.rotate":
 		return applyTeamVaultRotation(tx, actor, operation, payload, readID, now)
 	default:
 		return "operation is not supported by this sync version", "UNSUPPORTED_OPERATION"
 	}
+	if event != nil {
+		event.ActorID = actor
+		if audit.Record(tx, *event) != nil {
+			return "could not record audit entry", "INTERNAL_ERROR"
+		}
+	}
 	return "", ""
+}
+
+// removalEvent is member_left when someone removes themselves, member_removed otherwise.
+func removalEvent(teamID, actor, userID uuid.UUID) *models.TeamAuditEvent {
+	if actor == userID {
+		return &models.TeamAuditEvent{TeamID: teamID, Action: audit.MemberLeft}
+	}
+	return &models.TeamAuditEvent{TeamID: teamID, Action: audit.MemberRemoved, SubjectUserID: &userID}
 }
 
 func applyTeamVaultRotation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOperation, payload map[string]json.RawMessage, readID func(string) (uuid.UUID, bool), now string) (string, string) {
@@ -614,6 +642,9 @@ func applyTeamVaultRotation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOper
 			if err := tx.Where("team_id = ? AND recipient_user_id = ?", *vault.TeamID, invite.RecipientUserID).Delete(&models.VaultKeyEnvelope{}).Error; err != nil {
 				return "could not remove stale invitation key", "INTERNAL_ERROR"
 			}
+		}
+		if audit.Record(tx, models.TeamAuditEvent{TeamID: *vault.TeamID, ActorID: actor, Action: audit.VaultKeyRotated, VaultID: &vault.ID}) != nil {
+			return "could not record audit entry", "INTERNAL_ERROR"
 		}
 	}
 	return "", ""

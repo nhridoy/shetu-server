@@ -159,6 +159,12 @@ func TestRotationStagesAndPublishesAtomically(t *testing.T) {
 	if rec := call(http.MethodPost, base+"/commit", owner, map[string]any{"operation_id": opID}); rec.Code != http.StatusOK {
 		t.Fatalf("commit retry: %d %s", rec.Code, rec.Body.String())
 	}
+	// One audit entry for the rotation, even after a retried commit.
+	var rotated []models.TeamAuditEvent
+	db.Where("action = ? AND vault_id = ?", "vault_key_rotated", vaultID).Find(&rotated)
+	if len(rotated) != 1 || rotated[0].ActorID != owner {
+		t.Fatalf("rotation audit rows = %+v", rotated)
+	}
 	pull := call(http.MethodPost, "/api/v1/sync/pull", owner, map[string]any{"vault_id": vaultID, "after_cursor": 0, "limit": 100})
 	var pulled struct {
 		Reset          bool   `json:"reset"`

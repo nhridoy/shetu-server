@@ -6,6 +6,7 @@ import (
 	"errors"
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/nhridoy/shetu-server/internal/audit"
 	"github.com/nhridoy/shetu-server/internal/auth"
 	"github.com/nhridoy/shetu-server/internal/models"
 	teamsync "github.com/nhridoy/shetu-server/internal/sync"
@@ -412,6 +413,9 @@ func registerRotationRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 					if err := tx.Where("team_id = ? AND recipient_user_id = ?", *vault.TeamID, invite.RecipientUserID).Delete(&models.VaultKeyEnvelope{}).Error; err != nil {
 						return err
 					}
+				}
+				if err := audit.Record(tx, models.TeamAuditEvent{TeamID: *vault.TeamID, ActorID: actor, Action: audit.VaultKeyRotated, VaultID: &vaultID}); err != nil {
+					return err
 				}
 				return tx.Model(&stage).Updates(map[string]any{"state": "committed", "updated_at": now}).Error
 			})

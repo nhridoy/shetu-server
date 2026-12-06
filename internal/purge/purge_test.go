@@ -459,16 +459,27 @@ func TestPurgeOldSecurityEvents(t *testing.T) {
 func TestPurgeOldTeamAuditEvents(t *testing.T) {
 	db := openDB(t)
 	team := uuid.New()
-	now := time.Now()
-	db.Create(&models.TeamAuditEvent{TeamID: team, ActorID: uuid.New(), Action: "team_renamed", CreatedAt: now.Add(-366 * 24 * time.Hour)})
-	db.Create(&models.TeamAuditEvent{TeamID: team, ActorID: uuid.New(), Action: "team_renamed", CreatedAt: now.Add(-10 * 24 * time.Hour)})
-	n, err := PurgeOldTeamAuditEvents(db, now)
+	now := time.Now().UTC()
+	event := func(created, last time.Time) uint {
+		e := models.TeamAuditEvent{TeamID: team, ActorID: uuid.New(), Action: "item_updated", CreatedAt: created, LastAt: last}
+		if err := db.Create(&e).Error; err != nil {
+			t.Fatal(err)
+		}
+		return e.ID
+	}
+	expired := event(now.Add(-366*24*time.Hour), now.Add(-366*24*time.Hour))
+	recent := event(now.Add(-10*24*time.Hour), now.Add(-10*24*time.Hour))
+	// A merged edit streak that started long ago but is still going.
+	streak := event(now.Add(-400*24*time.Hour), now.Add(-24*time.Hour))
+	// Just inside the window, purged with a clock in a non-UTC zone.
+	edge := event(now.Add(-365*24*time.Hour+30*time.Minute), now.Add(-365*24*time.Hour+30*time.Minute))
+	n, err := PurgeOldTeamAuditEvents(db, now.In(time.FixedZone("IST", 5*3600+1800)))
 	if err != nil || n != 1 {
 		t.Fatalf("purged %d, %v; want 1", n, err)
 	}
-	var left int64
-	db.Model(&models.TeamAuditEvent{}).Where("team_id = ?", team).Count(&left)
-	if left != 1 {
-		t.Fatalf("left %d, want 1", left)
+	var left []uint
+	db.Model(&models.TeamAuditEvent{}).Where("team_id = ?", team).Order("id").Pluck("id", &left)
+	if len(left) != 3 || left[0] != recent || left[1] != streak || left[2] != edge {
+		t.Fatalf("left %v; want recent %d, streak %d, edge %d (expired %d gone)", left, recent, streak, edge, expired)
 	}
 }

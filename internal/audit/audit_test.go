@@ -86,3 +86,40 @@ func TestRecordDoesNotCoalesceOtherActorsOrActions(t *testing.T) {
 		t.Fatalf("want 4 rows, got %d: %+v", len(got), got)
 	}
 }
+
+func TestRecordKeepsTablesAndVaultsApart(t *testing.T) {
+	db := openDB(t)
+	team, actor, item, v1, v2 := uuid.New(), uuid.New(), uuid.New(), uuid.New(), uuid.New()
+	at(t, time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC))
+	host := itemEvent(team, actor, item, ItemUpdated)
+	host.VaultID = &v1
+	snippet := host
+	snippet.ItemTable = "snippets"
+	other := host
+	other.VaultID = &v2
+	for _, e := range []models.TeamAuditEvent{host, snippet, other} {
+		if err := Record(db, e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := rows(t, db); len(got) != 3 {
+		t.Fatalf("want 3 rows, got %d: %+v", len(got), got)
+	}
+}
+
+// The log pages newest id first, so a merged edit must move up to where its latest edit is.
+func TestRecordMovesMergedEditToTop(t *testing.T) {
+	db := openDB(t)
+	team, actor, item := uuid.New(), uuid.New(), uuid.New()
+	start := time.Date(2026, 12, 6, 10, 0, 0, 0, time.UTC)
+	at(t, start)
+	_ = Record(db, itemEvent(team, actor, item, ItemUpdated))
+	at(t, start.Add(time.Minute))
+	_ = Record(db, models.TeamAuditEvent{TeamID: team, ActorID: actor, Action: TeamRenamed, Detail: "X"})
+	at(t, start.Add(2*time.Minute))
+	_ = Record(db, itemEvent(team, actor, item, ItemUpdated))
+	got := rows(t, db)
+	if len(got) != 2 || got[0].Action != TeamRenamed || got[1].Action != ItemUpdated || got[1].Count != 2 || !got[1].CreatedAt.Equal(start) {
+		t.Fatalf("rows = %+v", got)
+	}
+}

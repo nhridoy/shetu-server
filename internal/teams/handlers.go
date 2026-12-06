@@ -1,6 +1,7 @@
 package teams
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -62,12 +63,20 @@ func RegisterRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 		now := models.CanonicalUTCMillis(time.Now())
 		name := strings.TrimSpace(request.Name)
 		if err := db.Transaction(func(tx *gorm.DB) error {
-			if err := tx.Model(&models.Team{}).Where("id = ? AND deleted_at IS NULL", teamID).
-				Updates(map[string]any{"name": name, "updated_at": now}).Error; err != nil {
-				return err
+			res := tx.Model(&models.Team{}).Where("id = ? AND deleted_at IS NULL", teamID).
+				Updates(map[string]any{"name": name, "updated_at": now})
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 0 {
+				return gorm.ErrRecordNotFound
 			}
 			return audit.Record(tx, models.TeamAuditEvent{TeamID: teamID, ActorID: actor, Action: audit.TeamRenamed, Detail: name})
 		}); err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				auth.Error(c, http.StatusNotFound, "TEAM_NOT_FOUND", "team not found")
+				return
+			}
 			auth.Error(c, http.StatusInternalServerError, "TEAM_UPDATE_FAILED", "could not update team")
 			return
 		}
@@ -197,7 +206,7 @@ func RegisterRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			if err := tx.Create(&member).Error; err != nil {
 				return err
 			}
-			return audit.Record(tx, models.TeamAuditEvent{TeamID: team.ID, ActorID: ownerID, Action: audit.TeamCreated})
+			return audit.Record(tx, models.TeamAuditEvent{TeamID: team.ID, ActorID: ownerID, Action: audit.TeamCreated, Detail: team.Name})
 		})
 		if err != nil {
 			auth.Error(c, http.StatusInternalServerError, "TEAM_CREATE_FAILED", "could not create team")

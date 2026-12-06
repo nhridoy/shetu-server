@@ -42,21 +42,29 @@ const coalesceWindow = 10 * time.Minute
 // Now is the clock Record stamps entries with; tests replace it.
 var Now = time.Now
 
-// Record writes e inside tx, the transaction of the change it describes.
+// Record writes e inside tx, the transaction of the change it describes. A merged edit is
+// re-inserted rather than updated in place, so it moves to the top of the newest-first log.
 func Record(tx *gorm.DB, e models.TeamAuditEvent) error {
 	now := Now().UTC()
+	e.ID, e.Count, e.CreatedAt, e.LastAt = 0, 1, now, now
 	if e.Action == ItemUpdated && e.ItemID != nil {
-		var prior models.TeamAuditEvent
-		err := tx.Where("team_id = ? AND actor_id = ? AND action = ? AND item_id = ? AND last_at >= ?",
-			e.TeamID, e.ActorID, ItemUpdated, *e.ItemID, now.Add(-coalesceWindow)).
-			Order("id DESC").Take(&prior).Error
-		if err == nil {
-			return tx.Model(&prior).Updates(map[string]any{"count": gorm.Expr("count + 1"), "last_at": now}).Error
+		q := tx.Where("team_id = ? AND actor_id = ? AND action = ? AND item_table = ? AND item_id = ? AND last_at >= ?",
+			e.TeamID, e.ActorID, ItemUpdated, e.ItemTable, *e.ItemID, now.Add(-coalesceWindow))
+		if e.VaultID == nil {
+			q = q.Where("vault_id IS NULL")
+		} else {
+			q = q.Where("vault_id = ?", *e.VaultID)
 		}
-		if !errors.Is(err, gorm.ErrRecordNotFound) {
+		var prior models.TeamAuditEvent
+		err := q.Order("id DESC").Take(&prior).Error
+		if err == nil {
+			if err := tx.Delete(&prior).Error; err != nil {
+				return err
+			}
+			e.Count, e.CreatedAt = prior.Count+1, prior.CreatedAt
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
 	}
-	e.ID, e.Count, e.CreatedAt, e.LastAt = 0, 1, now, now
 	return tx.Create(&e).Error
 }

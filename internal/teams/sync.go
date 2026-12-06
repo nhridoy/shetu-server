@@ -137,6 +137,12 @@ func registerTeamSyncRoute(protected *gin.RouterGroup, db *gorm.DB) {
 	})
 }
 
+// auditFailed marks a mutation whose audit entry could not be written: the transaction
+// rolls back instead of committing the change with a stored rejection.
+const auditFailed = "AUDIT_FAILED"
+
+var errAuditFailed = errors.New("could not record audit entry")
+
 func applyTeamSyncOperation(db *gorm.DB, actor uuid.UUID, operation teamSyncOperation) (teamSyncResult, error) {
 	result := teamSyncResult{OperationID: operation.OperationID}
 	err := db.Transaction(func(tx *gorm.DB) error {
@@ -147,6 +153,10 @@ func applyTeamSyncOperation(db *gorm.DB, actor uuid.UUID, operation teamSyncOper
 			return err
 		}
 		message, code := applyTeamSyncMutation(tx, actor, operation)
+		if code == auditFailed {
+			// Roll the change back and store no outcome, so the operation can be retried.
+			return errAuditFailed
+		}
 		if code == "" {
 			result.Status = "accepted"
 		} else {
@@ -211,7 +221,7 @@ func applyTeamSyncMutation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOpera
 		if err := tx.Create(&member).Error; err != nil {
 			return "could not create owner membership", "INTERNAL_ERROR"
 		}
-		event = &models.TeamAuditEvent{TeamID: id, Action: audit.TeamCreated}
+		event = &models.TeamAuditEvent{TeamID: id, Action: audit.TeamCreated, Detail: name}
 	case "team.rename":
 		id, ok := readID("team_id")
 		name, nameOK := readName()
@@ -225,8 +235,12 @@ func applyTeamSyncMutation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOpera
 		if role != "owner" && role != "admin" {
 			return "team management required", "FORBIDDEN"
 		}
-		if err := tx.Model(&models.Team{}).Where("id = ? AND deleted_at IS NULL", id).Updates(map[string]any{"name": name, "updated_at": now}).Error; err != nil {
+		res := tx.Model(&models.Team{}).Where("id = ? AND deleted_at IS NULL", id).Updates(map[string]any{"name": name, "updated_at": now})
+		if res.Error != nil {
 			return "could not rename team", "INTERNAL_ERROR"
+		}
+		if res.RowsAffected == 0 {
+			return "team not found", "TEAM_NOT_FOUND"
 		}
 		event = &models.TeamAuditEvent{TeamID: id, Action: audit.TeamRenamed, Detail: name}
 	case "team.delete":
@@ -541,7 +555,7 @@ func applyTeamSyncMutation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOpera
 	if event != nil {
 		event.ActorID = actor
 		if audit.Record(tx, *event) != nil {
-			return "could not record audit entry", "INTERNAL_ERROR"
+			return "could not record audit entry", auditFailed
 		}
 	}
 	return "", ""
@@ -644,7 +658,7 @@ func applyTeamVaultRotation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOper
 			}
 		}
 		if audit.Record(tx, models.TeamAuditEvent{TeamID: *vault.TeamID, ActorID: actor, Action: audit.VaultKeyRotated, VaultID: &vault.ID}) != nil {
-			return "could not record audit entry", "INTERNAL_ERROR"
+			return "could not record audit entry", auditFailed
 		}
 	}
 	return "", ""

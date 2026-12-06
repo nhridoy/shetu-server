@@ -192,8 +192,9 @@ func PurgeOldSecurityEvents(db *gorm.DB, now time.Time) (int64, error) {
 // teamAuditRetention is how long a team's audit log is kept.
 const teamAuditRetention = 365 * 24 * time.Hour
 
-// PurgeOldTeamAuditEvents deletes team audit entries older than the retention period.
+// PurgeOldTeamAuditEvents deletes team audit entries whose latest activity is older than the
+// retention period. The cutoff is UTC because SQLite compares the stored timestamp text.
 func PurgeOldTeamAuditEvents(db *gorm.DB, now time.Time) (int64, error) {
-	res := db.Where("created_at < ?", now.Add(-teamAuditRetention)).Delete(&models.TeamAuditEvent{})
+	res := db.Where("last_at < ?", now.UTC().Add(-teamAuditRetention)).Delete(&models.TeamAuditEvent{})
 	return res.RowsAffected, res.Error
 }

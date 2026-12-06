@@ -112,6 +112,9 @@ func TestAuditTeamAndMemberRoutes(t *testing.T) {
 			t.Fatalf("row %d (%s) actor = %s", i, r.Action, r.ActorID)
 		}
 	}
+	if rows[0].Detail != "Platform" {
+		t.Fatalf("create detail = %q", rows[0].Detail)
+	}
 	if rows[1].Detail != "Platform Ops" {
 		t.Fatalf("rename detail = %q", rows[1].Detail)
 	}
@@ -217,7 +220,11 @@ func TestAuditTeamSyncOperations(t *testing.T) {
 	sync("team.rename", map[string]any{"team_id": team, "name": "Offline Ops"})
 	sync("member.role", map[string]any{"team_id": f.team, "user_id": f.member, "role": "admin"})
 	sync("member.remove", map[string]any{"team_id": f.team, "user_id": f.member})
-	wantActions(t, auditRows(t, f, team), "team_created", "team_renamed")
+	created := auditRows(t, f, team)
+	wantActions(t, created, "team_created", "team_renamed")
+	if created[0].Detail != "Offline" {
+		t.Fatalf("sync create detail = %q", created[0].Detail)
+	}
 	rows := auditRows(t, f, f.team)
 	wantActions(t, rows, "member_role_changed", "member_removed")
 	if rows[0].Detail != "admin" || rows[1].SubjectUserID == nil || *rows[1].SubjectUserID != f.member {
@@ -234,10 +241,13 @@ func TestAuditNothingOnRejectedMutation(t *testing.T) {
 	if w := f.do(http.MethodPatch, path, f.owner, map[string]any{"name": "  "}); w.Code != http.StatusBadRequest {
 		t.Fatalf("empty rename: %d", w.Code)
 	}
-	w := f.do(http.MethodPost, "/api/v1/teams/sync", f.member, map[string]any{"operations": []any{map[string]any{
-		"operation_id": uuid.New(), "type": "team.rename", "payload": map[string]any{"team_id": f.team, "name": "Mine"}}}})
-	if w.Code >= 500 {
-		t.Fatalf("sync rename: %d %s", w.Code, w.Body.String())
+	if status := syncStatus(t, f, f.member, "team.rename", map[string]any{"team_id": f.team, "name": "Mine"}); status != "rejected" {
+		t.Fatalf("member sync rename: %q", status)
+	}
+	var team models.Team
+	f.db.First(&team, "id = ?", f.team)
+	if team.Name != "Ops" {
+		t.Fatalf("team renamed to %q", team.Name)
 	}
 	if rows := auditRows(t, f, f.team); len(rows) != 0 {
 		t.Fatalf("rejected changes were logged: %v", auditActions(rows))
@@ -337,5 +347,66 @@ func TestAuditListPeople(t *testing.T) {
 	if removed.Actor.ID != f.owner || removed.Actor.Email != f.owner.String()+"@example.com" || removed.Actor.Name != "U" ||
 		removed.Subject == nil || removed.Subject.ID != f.member || removed.Subject.Name != "U" {
 		t.Fatalf("people = %+v", removed)
+	}
+}
+
+func TestAuditFailureRollsBackSyncOperation(t *testing.T) {
+	f := newAuditFixture(t)
+	if err := f.db.Migrator().DropTable(&models.TeamAuditEvent{}); err != nil {
+		t.Fatal(err)
+	}
+	op := map[string]any{"operations": []any{map[string]any{
+		"operation_id": uuid.New(), "type": "team.rename", "payload": map[string]any{"team_id": f.team, "name": "Renamed"}}}}
+	if w := f.do(http.MethodPost, "/api/v1/teams/sync", f.owner, op); w.Code < 500 {
+		t.Fatalf("audit failure answered %d %s, want 5xx", w.Code, w.Body.String())
+	}
+	var team models.Team
+	f.db.First(&team, "id = ?", f.team)
+	if team.Name != "Ops" {
+		t.Fatalf("rename kept without its audit entry: %q", team.Name)
+	}
+	// Nothing was stored for the operation, so the same operation applies once the log works.
+	if err := models.AutoMigrate(f.db); err != nil {
+		t.Fatal(err)
+	}
+	if w := f.do(http.MethodPost, "/api/v1/teams/sync", f.owner, op); w.Code != http.StatusOK {
+		t.Fatalf("retry: %d %s", w.Code, w.Body.String())
+	}
+	f.db.First(&team, "id = ?", f.team)
+	if team.Name != "Renamed" || len(auditRows(t, f, f.team)) != 1 {
+		t.Fatalf("retry not applied: %q, %d rows", team.Name, len(auditRows(t, f, f.team)))
+	}
+}
+
+// syncStatus sends one team-sync operation and returns its stored status.
+func syncStatus(t *testing.T, f teamFixture, user uuid.UUID, kind string, payload map[string]any) string {
+	t.Helper()
+	w := f.do(http.MethodPost, "/api/v1/teams/sync", user, map[string]any{"operations": []any{map[string]any{
+		"operation_id": uuid.New(), "type": kind, "payload": payload}}})
+	var reply struct {
+		Data struct {
+			Results []struct {
+				Status string `json:"status"`
+			} `json:"results"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil || len(reply.Data.Results) != 1 {
+		t.Fatalf("sync %s: %d %s", kind, w.Code, w.Body.String())
+	}
+	return reply.Data.Results[0].Status
+}
+
+// A team deleted between the permission check and the update must not log a rename.
+func TestAuditRenameOfDeletedTeamLogsNothing(t *testing.T) {
+	f := newAuditFixture(t)
+	f.db.Model(&models.Team{}).Where("id = ?", f.team).Update("deleted_at", "2026-12-06T10:00:00.000Z")
+	if w := f.do(http.MethodPatch, "/api/v1/teams/"+f.team.String(), f.owner, map[string]any{"name": "Gone"}); w.Code != http.StatusNotFound {
+		t.Fatalf("rename deleted team: %d %s", w.Code, w.Body.String())
+	}
+	if status := syncStatus(t, f, f.owner, "team.rename", map[string]any{"team_id": f.team, "name": "Gone"}); status != "rejected" {
+		t.Fatalf("sync rename deleted team: %q", status)
+	}
+	if rows := auditRows(t, f, f.team); len(rows) != 0 {
+		t.Fatalf("logged: %v", auditActions(rows))
 	}
 }

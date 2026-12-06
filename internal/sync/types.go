@@ -17,6 +17,8 @@ type PushResult struct {
 	Fate            string         `json:"fate"`
 	CanonicalRecord map[string]any `json:"canonical_record"`
 	Cursor          uint64         `json:"cursor"`
+	// existed is whether an accepted record replaced a stored one; not sent or stored.
+	existed bool
 }
 
 type PullRequest struct {

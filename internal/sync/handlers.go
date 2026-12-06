@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/nhridoy/shetu-server/internal/audit"
 	"github.com/nhridoy/shetu-server/internal/live"
 	"maps"
 	"net/http"
@@ -282,7 +283,7 @@ func applyOperation(tx *gorm.DB, vaultID uuid.UUID, operation PushOperation, dev
 		if err := tx.Create(&change).Error; err != nil {
 			return PushResult{}, err
 		}
-		result = PushResult{OperationID: operation.OperationID, Fate: "accepted", CanonicalRecord: canonical, Cursor: change.Seq}
+		result = PushResult{OperationID: operation.OperationID, Fate: "accepted", CanonicalRecord: canonical, Cursor: change.Seq, existed: found}
 	}
 	encoded, err := json.Marshal(result)
 	if err != nil {
@@ -293,6 +294,26 @@ func applyOperation(tx *gorm.DB, vaultID uuid.UUID, operation PushOperation, dev
 		return PushResult{}, err
 	}
 	return result, nil
+}
+
+// recordItemChange logs an accepted change to a shared item in its team's audit log.
+func recordItemChange(tx *gorm.DB, vault models.Vault, actor uuid.UUID, operation PushOperation, result PushResult) error {
+	if result.Fate != "accepted" || vault.TeamID == nil || !audit.ItemTables[operation.Table] {
+		return nil
+	}
+	itemID, err := uuid.Parse(operation.Record["id"].(string))
+	if err != nil {
+		return err
+	}
+	action := audit.ItemCreated
+	if operation.Record["deleted_at"] != nil {
+		action = audit.ItemDeleted
+	} else if result.existed {
+		action = audit.ItemUpdated
+	}
+	vaultID := vault.ID
+	return audit.Record(tx, models.TeamAuditEvent{TeamID: *vault.TeamID, ActorID: actor, Action: action,
+		VaultID: &vaultID, ItemTable: operation.Table, ItemID: &itemID})
 }
 
 func HandlePush(db *gorm.DB) gin.HandlerFunc {
@@ -406,6 +427,9 @@ func HandlePush(db *gorm.DB) gin.HandlerFunc {
 					status = http.StatusConflict
 				}
 				if err != nil {
+					return err
+				}
+				if err := recordItemChange(tx, vault, userID, operation, result); err != nil {
 					return err
 				}
 				results = append(results, result)

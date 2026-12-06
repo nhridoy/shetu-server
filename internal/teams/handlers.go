@@ -31,6 +31,7 @@ func RegisterRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 	registerVaultRoutes(protected, db)
 	registerMemberRoutes(protected, db)
 	registerRotationRoutes(protected, db)
+	registerAuditRoutes(protected, db)
 	protected.PATCH("/teams/:id", func(c *gin.Context) {
 		actor, ok := userID(c)
 		if !ok {

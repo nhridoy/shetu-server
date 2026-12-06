@@ -3,6 +3,7 @@ package teams
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"testing"
 
 	"github.com/google/uuid"
@@ -240,5 +241,101 @@ func TestAuditNothingOnRejectedMutation(t *testing.T) {
 	}
 	if rows := auditRows(t, f, f.team); len(rows) != 0 {
 		t.Fatalf("rejected changes were logged: %v", auditActions(rows))
+	}
+}
+
+type auditPage struct {
+	Data struct {
+		Events []struct {
+			ID        uint   `json:"id"`
+			Action    string `json:"action"`
+			Detail    string `json:"detail"`
+			ItemTable string `json:"item_table"`
+			Count     int    `json:"count"`
+			Actor     struct {
+				ID    uuid.UUID `json:"id"`
+				Name  string    `json:"name"`
+				Email string    `json:"email"`
+			} `json:"actor"`
+			Subject *struct {
+				ID   uuid.UUID `json:"id"`
+				Name string    `json:"name"`
+			} `json:"subject"`
+		} `json:"events"`
+		Next *uint `json:"next"`
+	} `json:"data"`
+}
+
+func listAudit(t *testing.T, f teamFixture, user uuid.UUID, query string) (int, auditPage) {
+	t.Helper()
+	w := f.do(http.MethodGet, "/api/v1/teams/"+f.team.String()+"/audit"+query, user, nil)
+	var page auditPage
+	if w.Code == http.StatusOK {
+		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return w.Code, page
+}
+
+func TestAuditListAccess(t *testing.T) {
+	f := newAuditFixture(t)
+	admin := uuid.New()
+	f.db.Create(&models.User{ID: admin, Email: "admin@example.com", FullName: "Ada"})
+	f.db.Create(&models.TeamMember{ID: uuid.New(), TeamID: f.team, UserID: admin, Role: "admin", State: "active"})
+	other := uuid.New()
+	f.db.Create(&models.TeamAuditEvent{TeamID: f.team, ActorID: f.owner, Action: "team_renamed", Detail: "Ops"})
+	f.db.Create(&models.TeamAuditEvent{TeamID: other, ActorID: f.owner, Action: "team_renamed", Detail: "Elsewhere"})
+	for _, who := range []uuid.UUID{f.owner, admin} {
+		code, page := listAudit(t, f, who, "")
+		if code != http.StatusOK || len(page.Data.Events) != 1 || page.Data.Events[0].Detail != "Ops" {
+			t.Fatalf("reader %s: %d %+v", who, code, page)
+		}
+	}
+	for _, who := range []uuid.UUID{f.member, f.outsider} {
+		if code, _ := listAudit(t, f, who, ""); code != http.StatusForbidden {
+			t.Fatalf("%s: %d, want 403", who, code)
+		}
+	}
+	if w := f.do(http.MethodGet, "/api/v1/teams/not-a-team/audit", f.owner, nil); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad id: %d", w.Code)
+	}
+}
+
+func TestAuditListPaging(t *testing.T) {
+	f := newAuditFixture(t)
+	for i := 0; i < 120; i++ {
+		f.db.Create(&models.TeamAuditEvent{TeamID: f.team, ActorID: f.owner, Action: "item_created", ItemTable: "hosts"})
+	}
+	_, first := listAudit(t, f, f.owner, "")
+	events := first.Data.Events
+	if len(events) != 50 || first.Data.Next == nil || *first.Data.Next != events[49].ID || events[0].ID <= events[49].ID {
+		t.Fatalf("first page: %d events, next %v", len(events), first.Data.Next)
+	}
+	_, second := listAudit(t, f, f.owner, "?before="+strconv.FormatUint(uint64(*first.Data.Next), 10))
+	if len(second.Data.Events) != 50 || second.Data.Events[0].ID >= events[49].ID {
+		t.Fatalf("second page: %d events", len(second.Data.Events))
+	}
+	if _, big := listAudit(t, f, f.owner, "?limit=500"); len(big.Data.Events) != 100 {
+		t.Fatalf("limit cap: %d", len(big.Data.Events))
+	}
+}
+
+func TestAuditListPeople(t *testing.T) {
+	f := newAuditFixture(t)
+	gone := uuid.New()
+	f.db.Create(&models.TeamAuditEvent{TeamID: f.team, ActorID: f.owner, Action: "member_removed", SubjectUserID: &f.member})
+	f.db.Create(&models.TeamAuditEvent{TeamID: f.team, ActorID: gone, Action: "team_renamed", Detail: "X"})
+	code, page := listAudit(t, f, f.owner, "")
+	if code != http.StatusOK || len(page.Data.Events) != 2 {
+		t.Fatalf("%d %+v", code, page)
+	}
+	deleted, removed := page.Data.Events[0], page.Data.Events[1]
+	if deleted.Actor.ID != gone || deleted.Actor.Name != "" || deleted.Subject != nil {
+		t.Fatalf("deleted actor = %+v", deleted)
+	}
+	if removed.Actor.ID != f.owner || removed.Actor.Email != f.owner.String()+"@example.com" || removed.Actor.Name != "U" ||
+		removed.Subject == nil || removed.Subject.ID != f.member || removed.Subject.Name != "U" {
+		t.Fatalf("people = %+v", removed)
 	}
 }

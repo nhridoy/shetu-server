@@ -170,14 +170,15 @@ func RegisterRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 		now := models.CanonicalUTCMillis(time.Now())
 		err = teamsync.WithMutationBarrier(func() error {
 			return db.Transaction(func(tx *gorm.DB) error {
+				// Team row first, like rule changes and account purge, so they can't deadlock.
+				if err := tx.Model(&models.Team{}).Where("id = ? AND deleted_at IS NULL", teamID).
+					Updates(map[string]any{"deleted_at": now, "updated_at": now}).Error; err != nil {
+					return err
+				}
 				if err := tx.Model(&models.Vault{}).Where("team_id = ? AND deleted_at IS NULL", teamID).Update("deleted_at", now).Error; err != nil {
 					return err
 				}
-				if err := tx.Model(&models.TeamMember{}).Where("team_id = ?", teamID).Updates(map[string]any{"state": "removed", "updated_at": now}).Error; err != nil {
-					return err
-				}
-				return tx.Model(&models.Team{}).Where("id = ? AND deleted_at IS NULL", teamID).
-					Updates(map[string]any{"deleted_at": now, "updated_at": now}).Error
+				return tx.Model(&models.TeamMember{}).Where("team_id = ?", teamID).Updates(map[string]any{"state": "removed", "updated_at": now}).Error
 			})
 		})
 		if err != nil {

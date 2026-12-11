@@ -262,14 +262,15 @@ func applyTeamSyncMutation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOpera
 		if role != "owner" {
 			return "only the owner can delete this team", "FORBIDDEN"
 		}
+		// Team row first, like rule changes and account purge, so they can't deadlock.
+		if err := tx.Model(&models.Team{}).Where("id = ? AND deleted_at IS NULL", id).Updates(map[string]any{"deleted_at": now, "updated_at": now}).Error; err != nil {
+			return "could not delete team", "INTERNAL_ERROR"
+		}
 		if err := tx.Model(&models.Vault{}).Where("team_id = ? AND deleted_at IS NULL", id).Update("deleted_at", now).Error; err != nil {
 			return "could not delete team vaults", "INTERNAL_ERROR"
 		}
 		if err := tx.Model(&models.TeamMember{}).Where("team_id = ?", id).Updates(map[string]any{"state": "removed", "updated_at": now}).Error; err != nil {
 			return "could not remove team members", "INTERNAL_ERROR"
-		}
-		if err := tx.Model(&models.Team{}).Where("id = ? AND deleted_at IS NULL", id).Updates(map[string]any{"deleted_at": now, "updated_at": now}).Error; err != nil {
-			return "could not delete team", "INTERNAL_ERROR"
 		}
 	case "member.remove", "member.role":
 		teamID, ok := readID("team_id")

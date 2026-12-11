@@ -156,3 +156,33 @@ func TestPolicyNoEnvelopesWhileBlocked(t *testing.T) {
 		t.Fatalf("unblocked vaults: %v", snap.Vaults)
 	}
 }
+
+func TestPolicyOtherVaultRoutesRefuseBlockedMembers(t *testing.T) {
+	f, vault := blockedFixture(t)
+	// The blocked member is an admin, so rotation would otherwise be allowed.
+	f.db.Model(&models.TeamMember{}).Where("team_id = ? AND user_id = ?", f.team, f.member).Update("role", "admin")
+	f.db.Model(&models.Vault{}).Where("id = ?", vault).Update("rotation_state", "rotation_required")
+	routes := []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/vaults/" + vault.String() + "/key-envelope"},
+		// Stage and commit share rotationVault with the snapshot.
+		{http.MethodGet, "/api/v1/vaults/" + vault.String() + "/rotation/snapshot"},
+	}
+	for _, r := range routes {
+		w := f.do(r.method, r.path, f.member, map[string]any{})
+		if w.Code != http.StatusLocked {
+			t.Fatalf("%s %s: %d %s", r.method, r.path, w.Code, w.Body.String())
+		}
+	}
+	w := f.do(http.MethodGet, "/api/v1/teams/"+f.team.String()+"/vaults", f.member, nil)
+	var out struct {
+		Data []map[string]any `json:"data"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &out)
+	if w.Code != http.StatusOK || len(out.Data) != 0 {
+		t.Fatalf("vault list: %d %s", w.Code, w.Body.String())
+	}
+	enableTwoFactor(t, f, f.member)
+	if w := f.do(http.MethodGet, "/api/v1/vaults/"+vault.String()+"/key-envelope", f.member, nil); w.Code != http.StatusOK {
+		t.Fatalf("unblocked key-envelope: %d %s", w.Code, w.Body.String())
+	}
+}

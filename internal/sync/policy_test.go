@@ -24,12 +24,13 @@ func TestPolicyBlocksPullAndPush(t *testing.T) {
 		t.Fatalf("before the policy: push %d pull %d", p, q)
 	}
 	s.db.Model(&models.Team{}).Where("id = ?", s.team).Update("require_two_factor", true)
-	if p, q := push(), pull(); p != http.StatusForbidden || q != http.StatusForbidden {
+	// Not 403: clients take a 403 as "access revoked" and mark the vault revoked for good.
+	if p, q := push(), pull(); p != http.StatusLocked || q != http.StatusLocked {
 		t.Fatalf("blocked: push %d pull %d", p, q)
 	}
 	// A two-factor set-up that was never confirmed doesn't count.
 	s.db.Create(&models.TwoFactor{UserID: s.owner, PendingSecret: "s"})
-	if p, q := push(), pull(); p != http.StatusForbidden || q != http.StatusForbidden {
+	if p, q := push(), pull(); p != http.StatusLocked || q != http.StatusLocked {
 		t.Fatalf("unconfirmed two-factor: push %d pull %d", p, q)
 	}
 	now := time.Now()

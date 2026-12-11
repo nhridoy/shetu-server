@@ -68,11 +68,16 @@ func accessibleVault(tx *gorm.DB, vaultID, userID uuid.UUID) (models.Vault, bool
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return vault, true, false, nil
 	}
-	if err != nil {
-		return vault, true, false, err
+	return vault, true, err == nil, err
+}
+
+// blockedTeamVault reports whether a team policy holds back this team vault from the user.
+func blockedTeamVault(tx *gorm.DB, vault models.Vault, userID uuid.UUID) (bool, error) {
+	if vault.TeamID == nil {
+		return false, nil
 	}
-	blocked, err := policy.Blocked(tx, *vault.TeamID, userID)
-	return vault, true, err == nil && blocked == "", err
+	reason, err := policy.Blocked(tx, *vault.TeamID, userID)
+	return reason != "", err
 }
 
 func payloadVersionAndEpoch(data any) (int, int, error) {
@@ -391,6 +396,16 @@ func HandlePush(db *gorm.DB) gin.HandlerFunc {
 					return errors.New("vault already exists")
 				}
 			}
+			if exists && allowed {
+				blocked, err := blockedTeamVault(tx, vault, userID)
+				if err != nil {
+					return err
+				}
+				if blocked {
+					status = policy.Status
+					return errors.New(policy.TwoFactorRequired)
+				}
+			}
 			for _, operation := range request.Operations {
 				if isHistoryTable(operation.Table) {
 					if !exists || vault.TeamID != nil || vault.OwnerID != userID || vault.Kind != "personal" || !vault.IsDefault {
@@ -503,6 +518,13 @@ func HandlePull(db *gorm.DB) gin.HandlerFunc {
 		}
 		if !allowed {
 			c.JSON(http.StatusForbidden, gin.H{"error": "vault access denied"})
+			return
+		}
+		if blocked, err := blockedTeamVault(tx, vault, userID); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "authorization failed"})
+			return
+		} else if blocked {
+			c.JSON(policy.Status, gin.H{"error": policy.TwoFactorRequired})
 			return
 		}
 		limit := request.Limit

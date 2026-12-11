@@ -15,6 +15,7 @@ import (
 )
 
 var errMemberPermission = errors.New("member permission denied")
+var errPolicyBlocked = errors.New("a team policy holds back this vault")
 var errMemberUnavailable = errors.New("member unavailable")
 
 func registerMemberRoutes(protected *gin.RouterGroup, db *gorm.DB) {

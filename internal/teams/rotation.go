@@ -9,6 +9,7 @@ import (
 	"github.com/nhridoy/shetu-server/internal/audit"
 	"github.com/nhridoy/shetu-server/internal/auth"
 	"github.com/nhridoy/shetu-server/internal/models"
+	"github.com/nhridoy/shetu-server/internal/policy"
 	teamsync "github.com/nhridoy/shetu-server/internal/sync"
 	"gorm.io/gorm"
 	"net/http"
@@ -168,6 +169,12 @@ func rotationVault(tx *gorm.DB, vaultID, actor uuid.UUID) (models.Vault, error) 
 	if role != "owner" && role != "admin" {
 		return vault, errMemberPermission
 	}
+	// Rotation reads every encrypted row: not for a member a team policy holds back.
+	if blocked, err := policy.Blocked(tx, *vault.TeamID, actor); err != nil {
+		return vault, err
+	} else if blocked != "" {
+		return vault, errPolicyBlocked
+	}
 	return vault, nil
 }
 func rotationError(c *gin.Context, err error) {
@@ -175,6 +182,8 @@ func rotationError(c *gin.Context, err error) {
 	switch {
 	case errors.Is(err, errMemberPermission):
 		status, code = http.StatusForbidden, "FORBIDDEN"
+	case errors.Is(err, errPolicyBlocked):
+		status, code = policy.Status, "TWO_FACTOR_REQUIRED"
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		status, code = http.StatusNotFound, "VAULT_NOT_FOUND"
 	case errors.Is(err, errRotationInvalid):

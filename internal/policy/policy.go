@@ -2,6 +2,8 @@
 package policy
 
 import (
+	"net/http"
+
 	"github.com/google/uuid"
 	"github.com/nhridoy/shetu-server/internal/models"
 	"gorm.io/gorm"
@@ -9,6 +11,10 @@ import (
 
 // TwoFactorRequired is why a member of a team that requires two-factor gets no vault data.
 const TwoFactorRequired = "two_factor_required"
+
+// Status answers a blocked request. Never 403: clients take a 403 on a vault as "access
+// revoked" and mark the vault revoked for good, which a later unblock can't undo.
+const Status = http.StatusLocked
 
 // HasTwoFactor reports whether the account has finished setting up two-factor sign-in.
 func HasTwoFactor(db *gorm.DB, user uuid.UUID) (bool, error) {

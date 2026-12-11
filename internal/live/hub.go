@@ -53,10 +53,13 @@ func (h *Hub) Subscribe(userID uuid.UUID, deviceID string) (<-chan string, func(
 		list = list[1:]
 	}
 	h.subs[userID] = list
+	changed := h.Presence.streamOpened(userID, deviceID)
+	if evicted != nil && h.Presence.streamClosed(userID, evicted.device) {
+		changed = true
+	}
 	h.mu.Unlock()
-	h.Presence.streamOpened(userID, deviceID)
-	if evicted != nil {
-		h.Presence.streamClosed(userID, evicted.device)
+	if changed {
+		h.Presence.notify(userID)
 	}
 	return s.ch, func() {
 		h.mu.Lock()
@@ -73,10 +76,11 @@ func (h *Hub) Subscribe(userID uuid.UUID, deviceID string) (<-chan string, func(
 		if len(h.subs[userID]) == 0 {
 			delete(h.subs, userID)
 		}
-		h.mu.Unlock()
 		// An evicted stream was already counted as closed.
-		if removed {
-			h.Presence.streamClosed(userID, deviceID)
+		changed := removed && h.Presence.streamClosed(userID, deviceID)
+		h.mu.Unlock()
+		if changed {
+			h.Presence.notify(userID)
 		}
 	}
 }

@@ -178,3 +178,15 @@ func TestPresenceNoTeamNoSignal(t *testing.T) {
 		t.Fatalf("a user in no team signals nobody: %v", k)
 	}
 }
+
+func TestPresenceListSkipsDeletedVaults(t *testing.T) {
+	f := newPresenceFixture(t)
+	livetest.Listen(t, f.hub, f.member, "m1")
+	f.report(f.member, "m1", hostsBody(true, live.HostRef{VaultID: f.vault, ItemID: "web"}))
+	if err := f.db.Model(&models.Vault{}).Where("id = ?", f.vault).Update("deleted_at", "2026-12-11T00:00:00.000Z").Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, got := f.presence(t, f.owner); !got[f.member].Online || len(got[f.member].Hosts) != 0 {
+		t.Fatalf("a host in a deleted vault is still listed: %+v", got[f.member])
+	}
+}

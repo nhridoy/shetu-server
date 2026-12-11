@@ -98,16 +98,30 @@ func (p *Presence) Snapshot(user uuid.UUID) (online bool, hosts []HostRef) {
 	return p.snapshotLocked(user)
 }
 
-// change runs fn under the lock and reports whether the user's snapshot changed.
-func (p *Presence) change(user uuid.UUID, fn func()) {
+// mutate runs fn under the lock and reports whether the user's snapshot changed. It never
+// calls the hook, so the hub can call it while holding its own lock.
+func (p *Presence) mutate(user uuid.UUID, fn func()) bool {
 	p.mu.Lock()
+	defer p.mu.Unlock()
 	beforeOnline, beforeHosts := p.snapshotLocked(user)
 	fn()
 	afterOnline, afterHosts := p.snapshotLocked(user)
+	return beforeOnline != afterOnline || !slices.Equal(beforeHosts, afterHosts)
+}
+
+// notify calls the change hook; never with a lock held, since the hook publishes to the hub.
+func (p *Presence) notify(user uuid.UUID) {
+	p.mu.Lock()
 	hook := p.onChange
 	p.mu.Unlock()
-	if (beforeOnline != afterOnline || !slices.Equal(beforeHosts, afterHosts)) && hook != nil {
+	if hook != nil {
 		hook(user)
+	}
+}
+
+func (p *Presence) change(user uuid.UUID, fn func()) {
+	if p.mutate(user, fn) {
+		p.notify(user)
 	}
 }
 
@@ -142,8 +156,10 @@ func (p *Presence) Report(user uuid.UUID, device string, visible bool, hosts []H
 	})
 }
 
-func (p *Presence) streamOpened(user uuid.UUID, device string) {
-	p.change(user, func() {
+// streamOpened and streamClosed are called under the hub's lock, so counts follow the hub's
+// own list exactly; the caller notifies after releasing it.
+func (p *Presence) streamOpened(user uuid.UUID, device string) bool {
+	return p.mutate(user, func() {
 		d := p.device(user, device)
 		d.streams++
 		d.lingering = false
@@ -151,8 +167,8 @@ func (p *Presence) streamOpened(user uuid.UUID, device string) {
 	})
 }
 
-func (p *Presence) streamClosed(user uuid.UUID, device string) {
-	p.change(user, func() {
+func (p *Presence) streamClosed(user uuid.UUID, device string) bool {
+	return p.mutate(user, func() {
 		d := p.users[user][device]
 		if d == nil || d.streams == 0 {
 			return

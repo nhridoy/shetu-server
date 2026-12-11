@@ -44,8 +44,9 @@ func main() {
 	go purge.RunPurgeLoop(ctx, db, 24*time.Hour)
 
 	r := gin.New()
-	// The Docker health check requests "/" every 30s; logging it buries real traffic.
-	r.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{"/"}}), gin.Recovery())
+	// The Docker health check requests "/" every 30s; logging it buries real traffic. Presence
+	// reports are never logged: each one marks when someone opened or closed a session.
+	r.Use(gin.LoggerWithConfig(gin.LoggerConfig{SkipPaths: []string{"/", "/api/v1/me/presence"}}), gin.Recovery())
 
 	r.Use(auth.RequestID())
 	r.Use(auth.CORS(cfg.CORSAllowedOrigins))

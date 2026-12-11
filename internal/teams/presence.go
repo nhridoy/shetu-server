@@ -123,8 +123,14 @@ func registerPresenceRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			return
 		}
 		var members, vaults []uuid.UUID
-		db.Model(&models.TeamMember{}).Where("team_id = ? AND state = ?", teamID, "active").Pluck("user_id", &members)
-		db.Model(&models.Vault{}).Where("team_id = ?", teamID).Pluck("id", &vaults)
+		if err := db.Model(&models.TeamMember{}).Where("team_id = ? AND state = ?", teamID, "active").Pluck("user_id", &members).Error; err != nil {
+			auth.Error(c, http.StatusInternalServerError, "PRESENCE_FAILED", "could not list members")
+			return
+		}
+		if err := db.Model(&models.Vault{}).Where("team_id = ? AND deleted_at IS NULL", teamID).Pluck("id", &vaults).Error; err != nil {
+			auth.Error(c, http.StatusInternalServerError, "PRESENCE_FAILED", "could not list vaults")
+			return
+		}
 		inTeam := map[uuid.UUID]bool{}
 		for _, v := range vaults {
 			inTeam[v] = true

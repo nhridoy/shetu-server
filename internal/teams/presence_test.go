@@ -62,11 +62,13 @@ func (f presenceFixture) presence(t *testing.T, viewer uuid.UUID) (int, map[uuid
 	w := f.do(http.MethodGet, "/api/v1/teams/"+f.team.String()+"/presence", viewer, nil)
 	out := map[uuid.UUID]memberPresence{}
 	if w.Code == http.StatusOK {
-		var list []memberPresence
-		if err := json.Unmarshal(w.Body.Bytes(), &list); err != nil {
+		var page struct {
+			Data []memberPresence `json:"data"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil {
 			t.Fatal(err)
 		}
-		for _, m := range list {
+		for _, m := range page.Data {
 			out[m.UserID] = m
 		}
 	}

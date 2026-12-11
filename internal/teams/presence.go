@@ -140,6 +140,6 @@ func registerPresenceRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			}
 			out = append(out, view)
 		}
-		c.JSON(http.StatusOK, out)
+		auth.Success(c, http.StatusOK, out)
 	})
 }

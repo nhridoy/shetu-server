@@ -1,6 +1,8 @@
 package teams
 
 import (
+	"errors"
+	"log/slog"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -14,30 +16,38 @@ import (
 const (
 	maxPresenceHosts  = 50
 	maxPresenceItemID = 64
+	// 50 hosts of about 100 bytes each, with room to spare.
+	maxPresenceBody = 16 << 10
 )
 
 // activeTeamIDs is every team the user is an active member of.
-func activeTeamIDs(db *gorm.DB, user uuid.UUID) []uuid.UUID {
+func activeTeamIDs(db *gorm.DB, user uuid.UUID) ([]uuid.UUID, error) {
 	var ids []uuid.UUID
-	db.Model(&models.TeamMember{}).Where("user_id = ? AND state = ?", user, "active").Pluck("team_id", &ids)
-	return ids
+	err := db.Model(&models.TeamMember{}).Where("user_id = ? AND state = ?", user, "active").Pluck("team_id", &ids).Error
+	return ids, err
 }
 
 // teammates is the user plus the active members of every team the user is in; nil if none.
-func teammates(db *gorm.DB, user uuid.UUID) []uuid.UUID {
-	teams := activeTeamIDs(db, user)
-	if len(teams) == 0 {
-		return nil
+func teammates(db *gorm.DB, user uuid.UUID) ([]uuid.UUID, error) {
+	teams, err := activeTeamIDs(db, user)
+	if err != nil || len(teams) == 0 {
+		return nil, err
 	}
 	var users []uuid.UUID
-	db.Model(&models.TeamMember{}).Where("team_id IN ? AND state = ?", teams, "active").Distinct().Pluck("user_id", &users)
-	return users
+	err = db.Model(&models.TeamMember{}).Where("team_id IN ? AND state = ?", teams, "active").Distinct().Pluck("user_id", &users).Error
+	return users, err
 }
 
 // WatchPresence signals a user's teammates whenever that user's presence on hub changes.
 func WatchPresence(db *gorm.DB, hub *live.Hub) {
 	hub.Presence.Configure(func(user uuid.UUID) {
-		if users := teammates(db, user); len(users) > 0 {
+		users, err := teammates(db, user)
+		if err != nil {
+			// Teammates catch up on their next fetch (team page open, or a later signal).
+			slog.Warn("presence: teammate lookup failed", "error", err)
+			return
+		}
+		if len(users) > 0 {
 			hub.Publish(users, live.KindPresence, "")
 		}
 	}, 0)
@@ -63,9 +73,26 @@ func registerPresenceRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			auth.Error(c, http.StatusUnauthorized, "UNAUTHORIZED", "login required")
 			return
 		}
+		// Presence is per device; a shared fallback id would let sessions overwrite each other.
+		device := c.GetString("device_id")
+		if device == "" || device == "default" {
+			auth.Error(c, http.StatusBadRequest, "DEVICE_REQUIRED", "presence needs a device id")
+			return
+		}
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxPresenceBody)
 		var body presenceReport
 		if err := c.ShouldBindJSON(&body); err != nil {
+			if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+				auth.Error(c, http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "presence report exceeds 16 KiB")
+				return
+			}
 			auth.Error(c, http.StatusBadRequest, "VALIDATION_ERROR", "invalid presence")
+			return
+		}
+		// Hiding needs no lookups, so it works even while the database is failing.
+		if !body.Visible {
+			live.Default.Presence.Report(actor, device, false, nil)
+			c.Status(http.StatusNoContent)
 			return
 		}
 		if len(body.Hosts) > maxPresenceHosts {
@@ -80,9 +107,15 @@ func registerPresenceRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			}
 			vaultIDs = append(vaultIDs, h.VaultID)
 		}
-		// Only hosts in vaults of the caller's own teams; anything else is dropped.
+		// Only hosts in vaults of the caller's own teams; anything else is dropped. A failed
+		// lookup keeps the last report rather than replacing it with no hosts.
+		teams, err := activeTeamIDs(db, actor)
+		if err != nil {
+			auth.Error(c, http.StatusInternalServerError, "PRESENCE_FAILED", "could not check teams")
+			return
+		}
 		var allowed []uuid.UUID
-		if teams := activeTeamIDs(db, actor); len(vaultIDs) > 0 && len(teams) > 0 {
+		if len(vaultIDs) > 0 && len(teams) > 0 {
 			if err := db.Model(&models.Vault{}).Where("id IN ? AND team_id IN ? AND deleted_at IS NULL", vaultIDs, teams).
 				Pluck("id", &allowed).Error; err != nil {
 				auth.Error(c, http.StatusInternalServerError, "PRESENCE_FAILED", "could not check vaults")
@@ -98,7 +131,7 @@ func registerPresenceRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 				}
 			}
 		}
-		live.Default.Presence.Report(actor, c.GetString("device_id"), body.Visible, hosts)
+		live.Default.Presence.Report(actor, device, true, hosts)
 		c.Status(http.StatusNoContent)
 	})
 

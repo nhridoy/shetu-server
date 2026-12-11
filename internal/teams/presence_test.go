@@ -183,10 +183,62 @@ func TestPresenceListSkipsDeletedVaults(t *testing.T) {
 	f := newPresenceFixture(t)
 	livetest.Listen(t, f.hub, f.member, "m1")
 	f.report(f.member, "m1", hostsBody(true, live.HostRef{VaultID: f.vault, ItemID: "web"}))
+	if _, got := f.presence(t, f.owner); len(got[f.member].Hosts) != 1 {
+		t.Fatalf("before deletion the host is listed: %+v", got[f.member])
+	}
 	if err := f.db.Model(&models.Vault{}).Where("id = ?", f.vault).Update("deleted_at", "2026-12-11T00:00:00.000Z").Error; err != nil {
 		t.Fatal(err)
 	}
 	if _, got := f.presence(t, f.owner); !got[f.member].Online || len(got[f.member].Hosts) != 0 {
 		t.Fatalf("a host in a deleted vault is still listed: %+v", got[f.member])
+	}
+}
+
+func TestPresenceReportBodyLimit(t *testing.T) {
+	f := newPresenceFixture(t)
+	body := map[string]any{"visible": true, "hosts": []live.HostRef{}, "pad": strings.Repeat("x", 20<<10)}
+	w := f.report(f.member, "m1", body)
+	mustCode(t, "oversized body", http.StatusRequestEntityTooLarge, w, w.Body.String())
+}
+
+func TestPresenceNeedsARealDeviceID(t *testing.T) {
+	f := newPresenceFixture(t)
+	for _, device := range []string{"", "default"} {
+		w := f.report(f.member, device, hostsBody(true))
+		mustCode(t, "device "+device, http.StatusBadRequest, w, w.Body.String())
+	}
+}
+
+// closeDB makes every later query fail.
+func closeDB(t *testing.T, f presenceFixture) {
+	t.Helper()
+	sqlDB, err := f.db.DB()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sqlDB.Close()
+}
+
+func TestPresenceHideWorksWithoutTheDatabase(t *testing.T) {
+	f := newPresenceFixture(t)
+	livetest.Listen(t, f.hub, f.member, "m1")
+	f.report(f.member, "m1", hostsBody(true, live.HostRef{VaultID: f.vault, ItemID: "web"}))
+	closeDB(t, f)
+	w := f.report(f.member, "m1", hostsBody(false, live.HostRef{VaultID: f.vault, ItemID: "web"}))
+	mustCode(t, "hide", http.StatusNoContent, w, w.Body.String())
+	if online, hosts := f.hub.Presence.Snapshot(f.member); online || len(hosts) != 0 {
+		t.Fatalf("still visible after hiding: online=%v hosts=%v", online, hosts)
+	}
+}
+
+func TestPresenceLookupFailureKeepsLastReport(t *testing.T) {
+	f := newPresenceFixture(t)
+	livetest.Listen(t, f.hub, f.member, "m1")
+	f.report(f.member, "m1", hostsBody(true, live.HostRef{VaultID: f.vault, ItemID: "web"}))
+	closeDB(t, f)
+	w := f.report(f.member, "m1", hostsBody(true, live.HostRef{VaultID: f.vault, ItemID: "db"}))
+	mustCode(t, "lookup failure", http.StatusInternalServerError, w, w.Body.String())
+	if _, hosts := f.hub.Presence.Snapshot(f.member); len(hosts) != 1 || hosts[0].ItemID != "web" {
+		t.Fatalf("a failed lookup must not replace the last report: %v", hosts)
 	}
 }

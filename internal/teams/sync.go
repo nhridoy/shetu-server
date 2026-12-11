@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/nhridoy/shetu-server/internal/auth"
 	"github.com/nhridoy/shetu-server/internal/models"
+	"github.com/nhridoy/shetu-server/internal/policy"
 	"gorm.io/gorm"
 )
 
@@ -117,7 +118,13 @@ func registerTeamSyncRoute(protected *gin.RouterGroup, db *gorm.DB) {
 			}
 			cursor = &id
 		}
-		snapshot, nextCursor, hasMore, err := teamSyncSnapshot(db, actor, cursor)
+		// One two-factor decision for the whole response, so a team marked blocked never comes with its keys.
+		hasTwoFactor, err := policy.HasTwoFactor(db, actor)
+		if err != nil {
+			auth.Error(c, http.StatusInternalServerError, "TEAM_SYNC_FAILED", "could not read team snapshot")
+			return
+		}
+		snapshot, nextCursor, hasMore, err := teamSyncSnapshot(db, actor, hasTwoFactor, cursor)
 		if err != nil {
 			auth.Error(c, http.StatusInternalServerError, "TEAM_SYNC_FAILED", "could not read team snapshot")
 			return
@@ -128,7 +135,7 @@ func registerTeamSyncRoute(protected *gin.RouterGroup, db *gorm.DB) {
 			response.NextCursor = &value
 		}
 		response.HasMore = hasMore
-		response.Envelopes, err = staleTeamEnvelopes(db, actor, request.KnownVaultEpochs)
+		response.Envelopes, err = staleTeamEnvelopes(db, actor, hasTwoFactor, request.KnownVaultEpochs)
 		if err != nil {
 			auth.Error(c, http.StatusInternalServerError, "TEAM_SYNC_FAILED", "could not read team key envelopes")
 			return
@@ -255,14 +262,15 @@ func applyTeamSyncMutation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOpera
 		if role != "owner" {
 			return "only the owner can delete this team", "FORBIDDEN"
 		}
+		// Team row first, like rule changes and account purge, so they can't deadlock.
+		if err := tx.Model(&models.Team{}).Where("id = ? AND deleted_at IS NULL", id).Updates(map[string]any{"deleted_at": now, "updated_at": now}).Error; err != nil {
+			return "could not delete team", "INTERNAL_ERROR"
+		}
 		if err := tx.Model(&models.Vault{}).Where("team_id = ? AND deleted_at IS NULL", id).Update("deleted_at", now).Error; err != nil {
 			return "could not delete team vaults", "INTERNAL_ERROR"
 		}
 		if err := tx.Model(&models.TeamMember{}).Where("team_id = ?", id).Updates(map[string]any{"state": "removed", "updated_at": now}).Error; err != nil {
 			return "could not remove team members", "INTERNAL_ERROR"
-		}
-		if err := tx.Model(&models.Team{}).Where("id = ? AND deleted_at IS NULL", id).Updates(map[string]any{"deleted_at": now, "updated_at": now}).Error; err != nil {
-			return "could not delete team", "INTERNAL_ERROR"
 		}
 	case "member.remove", "member.role":
 		teamID, ok := readID("team_id")
@@ -585,6 +593,9 @@ func applyTeamVaultRotation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOper
 		return "invalid rotation ID", "VALIDATION_ERROR"
 	}
 	vault, err := rotationVault(tx, vaultID, actor)
+	if errors.Is(err, errPolicyBlocked) {
+		return "this team requires two-factor sign-in", policy.Code
+	}
 	if err != nil {
 		return "team management required", "FORBIDDEN"
 	}
@@ -668,9 +679,11 @@ func applyTeamVaultRotation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOper
 type teamWire struct {
 	models.Team
 	OwnerDeletionScheduledFor string `json:"owner_deletion_scheduled_for,omitempty"`
+	// Why this member gets no vault data for the team (see internal/policy); empty when they do.
+	Blocked string `json:"blocked,omitempty"`
 }
 
-func teamSyncSnapshot(db *gorm.DB, actor uuid.UUID, cursor *uuid.UUID) (map[string]any, uuid.UUID, bool, error) {
+func teamSyncSnapshot(db *gorm.DB, actor uuid.UUID, hasTwoFactor bool, cursor *uuid.UUID) (map[string]any, uuid.UUID, bool, error) {
 	var memberships []models.TeamMember
 	if err := db.Where("user_id = ? AND state = ?", actor, "active").Find(&memberships).Error; err != nil {
 		return nil, uuid.Nil, false, err
@@ -715,8 +728,14 @@ func teamSyncSnapshot(db *gorm.DB, actor uuid.UUID, cursor *uuid.UUID) (map[stri
 				scheduled[owner.ID] = owner.DeletionScheduledFor.UTC().Format(time.RFC3339)
 			}
 		}
+		vaultTeamIDs := make([]uuid.UUID, 0, len(page))
+		// Judged from the team rows above, so each team's flag and vaults agree.
 		for _, team := range page {
-			teams = append(teams, teamWire{Team: team, OwnerDeletionScheduledFor: scheduled[team.OwnerID]})
+			blocked := policy.BlockedBy(team, hasTwoFactor)
+			if blocked == "" {
+				vaultTeamIDs = append(vaultTeamIDs, team.ID)
+			}
+			teams = append(teams, teamWire{Team: team, OwnerDeletionScheduledFor: scheduled[team.OwnerID], Blocked: blocked})
 		}
 		if len(pageIDs) == 0 {
 			teamIDs = nil
@@ -742,8 +761,9 @@ func teamSyncSnapshot(db *gorm.DB, actor uuid.UUID, cursor *uuid.UUID) (map[stri
 				members = append(members, map[string]any{"id": member.ID, "team_id": member.TeamID, "user_id": member.UserID, "email": user.Email, "full_name": user.FullName, "avatar_url": user.AvatarURL, "role": member.Role, "created_at": member.CreatedAt, "public_key": publicKey, "fingerprint": fingerprint})
 			}
 		}
-		if len(teamIDs) > 0 {
-			if err := db.Where("team_id IN ? AND deleted_at IS NULL", teamIDs).Order("id").Find(&vaults).Error; err != nil {
+		// Members stay for a blocked team; its vaults don't.
+		if len(vaultTeamIDs) > 0 {
+			if err := db.Where("team_id IN ? AND deleted_at IS NULL", vaultTeamIDs).Order("id").Find(&vaults).Error; err != nil {
 				return nil, uuid.Nil, false, err
 			}
 		}
@@ -773,7 +793,7 @@ func teamSyncSnapshot(db *gorm.DB, actor uuid.UUID, cursor *uuid.UUID) (map[stri
 	return map[string]any{"teams": teams, "members": members, "invites": invites, "vaults": vaults, "revoked_team_ids": revokedTeamIDs, "deleted_vault_ids": deletedVaultIDs}, nextCursor, hasMore, nil
 }
 
-func staleTeamEnvelopes(db *gorm.DB, actor uuid.UUID, known []struct {
+func staleTeamEnvelopes(db *gorm.DB, actor uuid.UUID, hasTwoFactor bool, known []struct {
 	VaultID  uuid.UUID `json:"vault_id"`
 	KeyEpoch int       `json:"key_epoch"`
 }) ([]models.VaultKeyEnvelope, error) {
@@ -788,6 +808,14 @@ func staleTeamEnvelopes(db *gorm.DB, actor uuid.UUID, known []struct {
 	ids := make([]uuid.UUID, 0, len(memberships))
 	for _, member := range memberships {
 		ids = append(ids, member.TeamID)
+	}
+	if len(ids) > 0 && !hasTwoFactor {
+		// Without two-factor, teams that require it get no keys.
+		var strict []uuid.UUID
+		if err := db.Model(&models.Team{}).Where("id IN ? AND require_two_factor = ?", ids, true).Pluck("id", &strict).Error; err != nil {
+			return nil, err
+		}
+		ids = without(ids, strict)
 	}
 	if len(ids) == 0 {
 		return []models.VaultKeyEnvelope{}, nil
@@ -810,4 +838,18 @@ func staleTeamEnvelopes(db *gorm.DB, actor uuid.UUID, known []struct {
 		}
 	}
 	return result, nil
+}
+
+func without(ids, drop []uuid.UUID) []uuid.UUID {
+	skip := make(map[uuid.UUID]bool, len(drop))
+	for _, id := range drop {
+		skip[id] = true
+	}
+	kept := ids[:0]
+	for _, id := range ids {
+		if !skip[id] {
+			kept = append(kept, id)
+		}
+	}
+	return kept
 }

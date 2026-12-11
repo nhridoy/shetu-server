@@ -12,6 +12,7 @@ import (
 	"github.com/nhridoy/shetu-server/internal/audit"
 	"github.com/nhridoy/shetu-server/internal/auth"
 	"github.com/nhridoy/shetu-server/internal/models"
+	"github.com/nhridoy/shetu-server/internal/policy"
 	teamsync "github.com/nhridoy/shetu-server/internal/sync"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -147,6 +148,16 @@ func registerVaultRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			return
 		}
 		vaults := make([]models.Vault, 0)
+		blocked, err := policy.Blocked(db, teamID, actor)
+		if err != nil {
+			auth.Error(c, http.StatusInternalServerError, "TEAM_LOOKUP_FAILED", "team lookup failed")
+			return
+		}
+		// Same as the team snapshot: a blocked member doesn't see the team's vaults.
+		if blocked != "" {
+			auth.Success(c, http.StatusOK, vaults)
+			return
+		}
 		if err := db.Where("team_id = ? AND deleted_at IS NULL", teamID).Order("name, id").Find(&vaults).Error; err != nil {
 			auth.Error(c, http.StatusInternalServerError, "VAULT_LIST_FAILED", "could not list team vaults")
 			return
@@ -281,6 +292,13 @@ func registerVaultRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 		}
 		if role == "" {
 			auth.Error(c, http.StatusForbidden, "FORBIDDEN", "vault access denied")
+			return
+		}
+		if blocked, err := policy.Blocked(db, *vault.TeamID, actor); err != nil {
+			auth.Error(c, http.StatusInternalServerError, "TEAM_LOOKUP_FAILED", "team lookup failed")
+			return
+		} else if blocked != "" {
+			auth.Error(c, policy.Status, policy.Code, "this team requires two-factor sign-in")
 			return
 		}
 		var envelope models.VaultKeyEnvelope

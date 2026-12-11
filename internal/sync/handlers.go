@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/nhridoy/shetu-server/internal/models"
+	"github.com/nhridoy/shetu-server/internal/policy"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -68,6 +69,15 @@ func accessibleVault(tx *gorm.DB, vaultID, userID uuid.UUID) (models.Vault, bool
 		return vault, true, false, nil
 	}
 	return vault, true, err == nil, err
+}
+
+// blockedTeamVault reports whether a team policy holds back this team vault from the user.
+func blockedTeamVault(tx *gorm.DB, vault models.Vault, userID uuid.UUID) (bool, error) {
+	if vault.TeamID == nil {
+		return false, nil
+	}
+	reason, err := policy.Blocked(tx, *vault.TeamID, userID)
+	return reason != "", err
 }
 
 func payloadVersionAndEpoch(data any) (int, int, error) {
@@ -386,6 +396,16 @@ func HandlePush(db *gorm.DB) gin.HandlerFunc {
 					return errors.New("vault already exists")
 				}
 			}
+			if exists && allowed {
+				blocked, err := blockedTeamVault(tx, vault, userID)
+				if err != nil {
+					return err
+				}
+				if blocked {
+					status = policy.Status
+					return errors.New(policy.TwoFactorRequired)
+				}
+			}
 			for _, operation := range request.Operations {
 				if isHistoryTable(operation.Table) {
 					if !exists || vault.TeamID != nil || vault.OwnerID != userID || vault.Kind != "personal" || !vault.IsDefault {
@@ -441,6 +461,10 @@ func HandlePush(db *gorm.DB) gin.HandlerFunc {
 			message := "sync push failed"
 			if status < http.StatusInternalServerError {
 				message = err.Error()
+			}
+			if status == policy.Status {
+				c.JSON(status, gin.H{"error": message, "code": policy.Code})
+				return
 			}
 			c.JSON(status, gin.H{"error": message})
 			return
@@ -498,6 +522,13 @@ func HandlePull(db *gorm.DB) gin.HandlerFunc {
 		}
 		if !allowed {
 			c.JSON(http.StatusForbidden, gin.H{"error": "vault access denied"})
+			return
+		}
+		if blocked, err := blockedTeamVault(tx, vault, userID); err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "authorization failed"})
+			return
+		} else if blocked {
+			c.JSON(policy.Status, gin.H{"error": policy.TwoFactorRequired, "code": policy.Code})
 			return
 		}
 		limit := request.Limit

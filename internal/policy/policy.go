@@ -1,0 +1,34 @@
+// Package policy holds the team rules the server enforces.
+package policy
+
+import (
+	"github.com/google/uuid"
+	"github.com/nhridoy/shetu-server/internal/models"
+	"gorm.io/gorm"
+)
+
+// TwoFactorRequired is why a member of a team that requires two-factor gets no vault data.
+const TwoFactorRequired = "two_factor_required"
+
+// HasTwoFactor reports whether the account has finished setting up two-factor sign-in.
+func HasTwoFactor(db *gorm.DB, user uuid.UUID) (bool, error) {
+	var n int64
+	err := db.Model(&models.TwoFactor{}).Where("user_id = ? AND enabled_at IS NOT NULL", user).Count(&n).Error
+	return n > 0, err
+}
+
+// Blocked returns why the user may not have the team's vault data, or "" when they may.
+func Blocked(db *gorm.DB, teamID, user uuid.UUID) (string, error) {
+	var team models.Team
+	if err := db.Select("require_two_factor").Where("id = ?", teamID).Take(&team).Error; err != nil {
+		return "", err
+	}
+	if !team.RequireTwoFactor {
+		return "", nil
+	}
+	has, err := HasTwoFactor(db, user)
+	if err != nil || has {
+		return "", err
+	}
+	return TwoFactorRequired, nil
+}

@@ -13,6 +13,7 @@ import (
 const (
 	TeamCreated       = "team_created"
 	TeamRenamed       = "team_renamed"
+	PolicyChanged     = "policy_changed"
 	InviteSent        = "invite_sent"
 	InviteRevoked     = "invite_revoked"
 	InviteAccepted    = "invite_accepted"

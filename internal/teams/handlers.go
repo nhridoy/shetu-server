@@ -11,6 +11,7 @@ import (
 	"github.com/nhridoy/shetu-server/internal/audit"
 	"github.com/nhridoy/shetu-server/internal/auth"
 	"github.com/nhridoy/shetu-server/internal/models"
+	"github.com/nhridoy/shetu-server/internal/policy"
 	teamsync "github.com/nhridoy/shetu-server/internal/sync"
 	"gorm.io/gorm"
 )
@@ -55,24 +56,59 @@ func RegisterRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			return
 		}
 		var request struct {
-			Name string `json:"name"`
+			Name             *string `json:"name"`
+			RequireTwoFactor *bool   `json:"require_two_factor"`
 		}
-		if err := c.ShouldBindJSON(&request); err != nil || strings.TrimSpace(request.Name) == "" || len(request.Name) > 120 {
-			auth.Error(c, http.StatusBadRequest, "VALIDATION_ERROR", "invalid team name")
+		if err := c.ShouldBindJSON(&request); err != nil || (request.Name == nil && request.RequireTwoFactor == nil) {
+			auth.Error(c, http.StatusBadRequest, "VALIDATION_ERROR", "nothing to change")
 			return
 		}
 		now := models.CanonicalUTCMillis(time.Now())
-		name := strings.TrimSpace(request.Name)
+		updates := map[string]any{"updated_at": now}
+		events := []models.TeamAuditEvent{}
+		if request.Name != nil {
+			name := strings.TrimSpace(*request.Name)
+			if name == "" || len(name) > 120 {
+				auth.Error(c, http.StatusBadRequest, "VALIDATION_ERROR", "invalid team name")
+				return
+			}
+			updates["name"] = name
+			events = append(events, models.TeamAuditEvent{TeamID: teamID, ActorID: actor, Action: audit.TeamRenamed, Detail: name})
+		}
+		if on := request.RequireTwoFactor; on != nil {
+			if *on {
+				// The one turning it on must meet it; turning it off never needs it.
+				has, err := policy.HasTwoFactor(db, actor)
+				if err != nil {
+					auth.Error(c, http.StatusInternalServerError, "TEAM_UPDATE_FAILED", "could not update team")
+					return
+				}
+				if !has {
+					auth.Error(c, http.StatusConflict, "TWO_FACTOR_NEEDED", "turn on two-factor for your own account first")
+					return
+				}
+			}
+			updates["require_two_factor"] = *on
+			detail := "require_two_factor=off"
+			if *on {
+				detail = "require_two_factor=on"
+			}
+			events = append(events, models.TeamAuditEvent{TeamID: teamID, ActorID: actor, Action: audit.PolicyChanged, Detail: detail})
+		}
 		if err := db.Transaction(func(tx *gorm.DB) error {
-			res := tx.Model(&models.Team{}).Where("id = ? AND deleted_at IS NULL", teamID).
-				Updates(map[string]any{"name": name, "updated_at": now})
+			res := tx.Model(&models.Team{}).Where("id = ? AND deleted_at IS NULL", teamID).Updates(updates)
 			if res.Error != nil {
 				return res.Error
 			}
 			if res.RowsAffected == 0 {
 				return gorm.ErrRecordNotFound
 			}
-			return audit.Record(tx, models.TeamAuditEvent{TeamID: teamID, ActorID: actor, Action: audit.TeamRenamed, Detail: name})
+			for _, event := range events {
+				if err := audit.Record(tx, event); err != nil {
+					return err
+				}
+			}
+			return nil
 		}); err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				auth.Error(c, http.StatusNotFound, "TEAM_NOT_FOUND", "team not found")

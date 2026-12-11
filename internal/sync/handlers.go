@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
 	"github.com/nhridoy/shetu-server/internal/models"
+	"github.com/nhridoy/shetu-server/internal/policy"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -67,7 +68,11 @@ func accessibleVault(tx *gorm.DB, vaultID, userID uuid.UUID) (models.Vault, bool
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return vault, true, false, nil
 	}
-	return vault, true, err == nil, err
+	if err != nil {
+		return vault, true, false, err
+	}
+	blocked, err := policy.Blocked(tx, *vault.TeamID, userID)
+	return vault, true, err == nil && blocked == "", err
 }
 
 func payloadVersionAndEpoch(data any) (int, int, error) {

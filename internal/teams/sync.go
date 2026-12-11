@@ -13,6 +13,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/nhridoy/shetu-server/internal/auth"
 	"github.com/nhridoy/shetu-server/internal/models"
+	"github.com/nhridoy/shetu-server/internal/policy"
 	"gorm.io/gorm"
 )
 
@@ -668,6 +669,8 @@ func applyTeamVaultRotation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOper
 type teamWire struct {
 	models.Team
 	OwnerDeletionScheduledFor string `json:"owner_deletion_scheduled_for,omitempty"`
+	// Why this member gets no vault data for the team (see internal/policy); empty when they do.
+	Blocked string `json:"blocked,omitempty"`
 }
 
 func teamSyncSnapshot(db *gorm.DB, actor uuid.UUID, cursor *uuid.UUID) (map[string]any, uuid.UUID, bool, error) {
@@ -715,8 +718,16 @@ func teamSyncSnapshot(db *gorm.DB, actor uuid.UUID, cursor *uuid.UUID) (map[stri
 				scheduled[owner.ID] = owner.DeletionScheduledFor.UTC().Format(time.RFC3339)
 			}
 		}
+		vaultTeamIDs := make([]uuid.UUID, 0, len(page))
 		for _, team := range page {
-			teams = append(teams, teamWire{Team: team, OwnerDeletionScheduledFor: scheduled[team.OwnerID]})
+			blocked, err := policy.Blocked(db, team.ID, actor)
+			if err != nil {
+				return nil, uuid.Nil, false, err
+			}
+			if blocked == "" {
+				vaultTeamIDs = append(vaultTeamIDs, team.ID)
+			}
+			teams = append(teams, teamWire{Team: team, OwnerDeletionScheduledFor: scheduled[team.OwnerID], Blocked: blocked})
 		}
 		if len(pageIDs) == 0 {
 			teamIDs = nil
@@ -742,8 +753,9 @@ func teamSyncSnapshot(db *gorm.DB, actor uuid.UUID, cursor *uuid.UUID) (map[stri
 				members = append(members, map[string]any{"id": member.ID, "team_id": member.TeamID, "user_id": member.UserID, "email": user.Email, "full_name": user.FullName, "avatar_url": user.AvatarURL, "role": member.Role, "created_at": member.CreatedAt, "public_key": publicKey, "fingerprint": fingerprint})
 			}
 		}
-		if len(teamIDs) > 0 {
-			if err := db.Where("team_id IN ? AND deleted_at IS NULL", teamIDs).Order("id").Find(&vaults).Error; err != nil {
+		// Members stay for a blocked team; its vaults don't.
+		if len(vaultTeamIDs) > 0 {
+			if err := db.Where("team_id IN ? AND deleted_at IS NULL", vaultTeamIDs).Order("id").Find(&vaults).Error; err != nil {
 				return nil, uuid.Nil, false, err
 			}
 		}
@@ -787,7 +799,13 @@ func staleTeamEnvelopes(db *gorm.DB, actor uuid.UUID, known []struct {
 	}
 	ids := make([]uuid.UUID, 0, len(memberships))
 	for _, member := range memberships {
-		ids = append(ids, member.TeamID)
+		blocked, err := policy.Blocked(db, member.TeamID, actor)
+		if err != nil {
+			return nil, err
+		}
+		if blocked == "" {
+			ids = append(ids, member.TeamID)
+		}
 	}
 	if len(ids) == 0 {
 		return []models.VaultKeyEnvelope{}, nil

@@ -85,3 +85,74 @@ func TestPolicyEmptyPatchRefused(t *testing.T) {
 		t.Fatalf("blank name: %d", code)
 	}
 }
+
+// blockedFixture: f.team requires two-factor, has one vault with an envelope for the member,
+// and the member has no two-factor.
+func blockedFixture(t *testing.T) (teamFixture, uuid.UUID) {
+	t.Helper()
+	f := newTeamFixture(t)
+	vault := uuid.New()
+	f.db.Create(&models.Vault{ID: vault, OwnerID: f.owner, TeamID: &f.team, Kind: "team", Name: "Shared", KeyEpoch: 1, RotationState: "ready"})
+	f.db.Create(&models.VaultKeyEnvelope{ID: uuid.New(), VaultID: vault, TeamID: f.team, Epoch: 1, RecipientUserID: f.member,
+		RecipientFingerprint: "fp", EphemeralPublicKey: "k", Nonce: "n", Ciphertext: "c", CreatedAt: "2026-12-11T00:00:00.000Z"})
+	f.db.Model(&models.Team{}).Where("id = ?", f.team).Update("require_two_factor", true)
+	return f, vault
+}
+
+func snapshotJSON(t *testing.T, f teamFixture, user uuid.UUID) struct {
+	Teams   []map[string]any `json:"teams"`
+	Members []map[string]any `json:"members"`
+	Vaults  []map[string]any `json:"vaults"`
+} {
+	t.Helper()
+	snap, _, _, err := teamSyncSnapshot(f.db, user, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := json.Marshal(snap)
+	var out struct {
+		Teams   []map[string]any `json:"teams"`
+		Members []map[string]any `json:"members"`
+		Vaults  []map[string]any `json:"vaults"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func TestPolicySnapshotMarksBlocked(t *testing.T) {
+	f, _ := blockedFixture(t)
+	snap := snapshotJSON(t, f, f.member)
+	if len(snap.Teams) != 1 || snap.Teams[0]["blocked"] != "two_factor_required" || snap.Teams[0]["require_two_factor"] != true {
+		t.Fatalf("teams: %v", snap.Teams)
+	}
+	if len(snap.Vaults) != 0 {
+		t.Fatalf("vaults sent to a blocked member: %v", snap.Vaults)
+	}
+	// Members stay, so the member list and key rotation keep working.
+	if len(snap.Members) != 2 {
+		t.Fatalf("members: %v", snap.Members)
+	}
+	enableTwoFactor(t, f, f.owner)
+	owner := snapshotJSON(t, f, f.owner)
+	if _, blocked := owner.Teams[0]["blocked"]; blocked || len(owner.Vaults) != 1 {
+		t.Fatalf("owner with two-factor: %v %v", owner.Teams, owner.Vaults)
+	}
+}
+
+func TestPolicyNoEnvelopesWhileBlocked(t *testing.T) {
+	f, _ := blockedFixture(t)
+	envelopes, err := staleTeamEnvelopes(f.db, f.member, nil)
+	if err != nil || len(envelopes) != 0 {
+		t.Fatalf("blocked: %v %v", envelopes, err)
+	}
+	enableTwoFactor(t, f, f.member)
+	envelopes, err = staleTeamEnvelopes(f.db, f.member, nil)
+	if err != nil || len(envelopes) != 1 {
+		t.Fatalf("unblocked: %v %v", envelopes, err)
+	}
+	if snap := snapshotJSON(t, f, f.member); len(snap.Vaults) != 1 {
+		t.Fatalf("unblocked vaults: %v", snap.Vaults)
+	}
+}

@@ -19,11 +19,12 @@ func HasTwoFactor(db *gorm.DB, user uuid.UUID) (bool, error) {
 
 // Blocked returns why the user may not have the team's vault data, or "" when they may.
 func Blocked(db *gorm.DB, teamID, user uuid.UUID) (string, error) {
-	var team models.Team
-	if err := db.Select("require_two_factor").Where("id = ?", teamID).Take(&team).Error; err != nil {
+	var teams []models.Team
+	if err := db.Select("require_two_factor").Where("id = ?", teamID).Limit(1).Find(&teams).Error; err != nil {
 		return "", err
 	}
-	if !team.RequireTwoFactor {
+	// A missing team is left to the membership checks.
+	if len(teams) == 0 || !teams[0].RequireTwoFactor {
 		return "", nil
 	}
 	has, err := HasTwoFactor(db, user)

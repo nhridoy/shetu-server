@@ -14,6 +14,7 @@ import (
 	"github.com/nhridoy/shetu-server/internal/policy"
 	teamsync "github.com/nhridoy/shetu-server/internal/sync"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 func userID(c *gin.Context) (uuid.UUID, bool) {
@@ -90,8 +91,8 @@ func RegisterRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			}
 		}
 		if err := db.Transaction(func(tx *gorm.DB) error {
-			// Checked again here: the actor may have been demoted or removed since the check above.
-			role, err := RoleFor(tx, teamID, actor)
+			// Checked again here, with the actor's membership row locked until commit, so a demotion or removal waits for this write.
+			role, err := RoleFor(tx.Clauses(clause.Locking{Strength: "UPDATE"}), teamID, actor)
 			if err != nil {
 				return err
 			}

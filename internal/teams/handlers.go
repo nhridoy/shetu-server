@@ -88,14 +88,31 @@ func RegisterRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 					return
 				}
 			}
-			updates["require_two_factor"] = *on
-			detail := "require_two_factor=off"
-			if *on {
-				detail = "require_two_factor=on"
-			}
-			events = append(events, models.TeamAuditEvent{TeamID: teamID, ActorID: actor, Action: audit.PolicyChanged, Detail: detail})
 		}
 		if err := db.Transaction(func(tx *gorm.DB) error {
+			// Checked again here: the actor may have been demoted or removed since the check above.
+			role, err := RoleFor(tx, teamID, actor)
+			if err != nil {
+				return err
+			}
+			if role != "owner" && role != "admin" {
+				return errMemberPermission
+			}
+			if on := request.RequireTwoFactor; on != nil {
+				var current models.Team
+				if err := tx.Select("require_two_factor").Where("id = ? AND deleted_at IS NULL", teamID).Take(&current).Error; err != nil {
+					return err
+				}
+				// Only a real change is recorded, so retries don't fill the activity log.
+				if current.RequireTwoFactor != *on {
+					updates["require_two_factor"] = *on
+					detail := "require_two_factor=off"
+					if *on {
+						detail = "require_two_factor=on"
+					}
+					events = append(events, models.TeamAuditEvent{TeamID: teamID, ActorID: actor, Action: audit.PolicyChanged, Detail: detail})
+				}
+			}
 			res := tx.Model(&models.Team{}).Where("id = ? AND deleted_at IS NULL", teamID).Updates(updates)
 			if res.Error != nil {
 				return res.Error
@@ -112,6 +129,10 @@ func RegisterRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 		}); err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				auth.Error(c, http.StatusNotFound, "TEAM_NOT_FOUND", "team not found")
+				return
+			}
+			if errors.Is(err, errMemberPermission) {
+				auth.Error(c, http.StatusForbidden, "FORBIDDEN", "team management required")
 				return
 			}
 			auth.Error(c, http.StatusInternalServerError, "TEAM_UPDATE_FAILED", "could not update team")

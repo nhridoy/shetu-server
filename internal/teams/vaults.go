@@ -298,7 +298,7 @@ func registerVaultRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			auth.Error(c, http.StatusInternalServerError, "TEAM_LOOKUP_FAILED", "team lookup failed")
 			return
 		} else if blocked != "" {
-			auth.Error(c, policy.Status, "TWO_FACTOR_REQUIRED", "this team requires two-factor sign-in")
+			auth.Error(c, policy.Status, policy.Code, "this team requires two-factor sign-in")
 			return
 		}
 		var envelope models.VaultKeyEnvelope

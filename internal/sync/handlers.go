@@ -462,6 +462,10 @@ func HandlePush(db *gorm.DB) gin.HandlerFunc {
 			if status < http.StatusInternalServerError {
 				message = err.Error()
 			}
+			if status == policy.Status {
+				c.JSON(status, gin.H{"error": message, "code": policy.Code})
+				return
+			}
 			c.JSON(status, gin.H{"error": message})
 			return
 		}
@@ -524,7 +528,7 @@ func HandlePull(db *gorm.DB) gin.HandlerFunc {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": "authorization failed"})
 			return
 		} else if blocked {
-			c.JSON(policy.Status, gin.H{"error": policy.TwoFactorRequired})
+			c.JSON(policy.Status, gin.H{"error": policy.TwoFactorRequired, "code": policy.Code})
 			return
 		}
 		limit := request.Limit

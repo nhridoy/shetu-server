@@ -183,7 +183,7 @@ func rotationError(c *gin.Context, err error) {
 	case errors.Is(err, errMemberPermission):
 		status, code = http.StatusForbidden, "FORBIDDEN"
 	case errors.Is(err, errPolicyBlocked):
-		status, code = policy.Status, "TWO_FACTOR_REQUIRED"
+		status, code = policy.Status, policy.Code
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		status, code = http.StatusNotFound, "VAULT_NOT_FOUND"
 	case errors.Is(err, errRotationInvalid):

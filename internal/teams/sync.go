@@ -586,6 +586,9 @@ func applyTeamVaultRotation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOper
 		return "invalid rotation ID", "VALIDATION_ERROR"
 	}
 	vault, err := rotationVault(tx, vaultID, actor)
+	if errors.Is(err, errPolicyBlocked) {
+		return "this team requires two-factor sign-in", policy.Code
+	}
 	if err != nil {
 		return "team management required", "FORBIDDEN"
 	}
@@ -719,11 +722,13 @@ func teamSyncSnapshot(db *gorm.DB, actor uuid.UUID, cursor *uuid.UUID) (map[stri
 			}
 		}
 		vaultTeamIDs := make([]uuid.UUID, 0, len(page))
+		// Read once and judged from the team rows above, so each team's flag and vaults agree.
+		hasTwoFactor, err := policy.HasTwoFactor(db, actor)
+		if err != nil {
+			return nil, uuid.Nil, false, err
+		}
 		for _, team := range page {
-			blocked, err := policy.Blocked(db, team.ID, actor)
-			if err != nil {
-				return nil, uuid.Nil, false, err
-			}
+			blocked := policy.BlockedBy(team, hasTwoFactor)
 			if blocked == "" {
 				vaultTeamIDs = append(vaultTeamIDs, team.ID)
 			}
@@ -799,12 +804,20 @@ func staleTeamEnvelopes(db *gorm.DB, actor uuid.UUID, known []struct {
 	}
 	ids := make([]uuid.UUID, 0, len(memberships))
 	for _, member := range memberships {
-		blocked, err := policy.Blocked(db, member.TeamID, actor)
+		ids = append(ids, member.TeamID)
+	}
+	if len(ids) > 0 {
+		hasTwoFactor, err := policy.HasTwoFactor(db, actor)
 		if err != nil {
 			return nil, err
 		}
-		if blocked == "" {
-			ids = append(ids, member.TeamID)
+		if !hasTwoFactor {
+			// Without two-factor, teams that require it get no keys.
+			var strict []uuid.UUID
+			if err := db.Model(&models.Team{}).Where("id IN ? AND require_two_factor = ?", ids, true).Pluck("id", &strict).Error; err != nil {
+				return nil, err
+			}
+			ids = without(ids, strict)
 		}
 	}
 	if len(ids) == 0 {
@@ -828,4 +841,18 @@ func staleTeamEnvelopes(db *gorm.DB, actor uuid.UUID, known []struct {
 		}
 	}
 	return result, nil
+}
+
+func without(ids, drop []uuid.UUID) []uuid.UUID {
+	skip := make(map[uuid.UUID]bool, len(drop))
+	for _, id := range drop {
+		skip[id] = true
+	}
+	kept := ids[:0]
+	for _, id := range ids {
+		if !skip[id] {
+			kept = append(kept, id)
+		}
+	}
+	return kept
 }

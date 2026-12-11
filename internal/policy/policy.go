@@ -16,6 +16,9 @@ const TwoFactorRequired = "two_factor_required"
 // revoked" and mark the vault revoked for good, which a later unblock can't undo.
 const Status = http.StatusLocked
 
+// Code is the error code sent with Status.
+const Code = "TWO_FACTOR_REQUIRED"
+
 // HasTwoFactor reports whether the account has finished setting up two-factor sign-in.
 func HasTwoFactor(db *gorm.DB, user uuid.UUID) (bool, error) {
 	var n int64
@@ -34,8 +37,16 @@ func Blocked(db *gorm.DB, teamID, user uuid.UUID) (string, error) {
 		return "", nil
 	}
 	has, err := HasTwoFactor(db, user)
-	if err != nil || has {
+	if err != nil {
 		return "", err
 	}
-	return TwoFactorRequired, nil
+	return BlockedBy(teams[0], has), nil
+}
+
+// BlockedBy is Blocked for a team row already loaded, when the caller checked two-factor once.
+func BlockedBy(team models.Team, hasTwoFactor bool) string {
+	if team.RequireTwoFactor && !hasTwoFactor {
+		return TwoFactorRequired
+	}
+	return ""
 }

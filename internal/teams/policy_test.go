@@ -186,3 +186,33 @@ func TestPolicyOtherVaultRoutesRefuseBlockedMembers(t *testing.T) {
 		t.Fatalf("unblocked key-envelope: %d %s", w.Code, w.Body.String())
 	}
 }
+
+func TestPolicyTeamSyncRotationSaysWhy(t *testing.T) {
+	f, vault := blockedFixture(t)
+	f.db.Model(&models.TeamMember{}).Where("team_id = ? AND user_id = ?", f.team, f.member).Update("role", "admin")
+	f.db.Model(&models.Vault{}).Where("id = ?", vault).Update("rotation_state", "rotation_required")
+	payload := map[string]json.RawMessage{
+		"expected_key_epoch": json.RawMessage("1"), "expected_revision": json.RawMessage("0"),
+		"new_key_epoch": json.RawMessage("2"), "envelopes": json.RawMessage("[]"), "rows": json.RawMessage("[]"),
+	}
+	ids := map[string]uuid.UUID{"vault_id": vault, "rotation_id": uuid.New()}
+	readID := func(key string) (uuid.UUID, bool) { id, ok := ids[key]; return id, ok }
+	if _, code := applyTeamVaultRotation(f.db, f.member, teamSyncOperation{}, payload, readID, "now"); code != "TWO_FACTOR_REQUIRED" {
+		t.Fatalf("code: %s", code)
+	}
+}
+
+func TestPolicyAuditOnlyOnChange(t *testing.T) {
+	f := newTeamFixture(t)
+	enableTwoFactor(t, f, f.owner)
+	for _, on := range []bool{true, true, false, false} {
+		if code, out := f.setPolicy(f.owner, map[string]any{"require_two_factor": on}); code != http.StatusOK {
+			t.Fatalf("set %v: %d %v", on, code, out)
+		}
+	}
+	var n int64
+	f.db.Model(&models.TeamAuditEvent{}).Where("team_id = ? AND action = ?", f.team, audit.PolicyChanged).Count(&n)
+	if n != 2 {
+		t.Fatalf("audit events: %d, want 2 (one per real change)", n)
+	}
+}

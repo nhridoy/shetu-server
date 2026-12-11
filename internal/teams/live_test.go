@@ -47,6 +47,7 @@ func newTeamFixture(t *testing.T) teamFixture {
 		if id, err := uuid.Parse(c.GetHeader("X-Test-User")); err == nil {
 			c.Set("user_id", id)
 		}
+		c.Set("device_id", c.GetHeader("X-Test-Device"))
 		c.Next()
 	})
 	RegisterRoutes(f.router.Group("/api/v1"), db)

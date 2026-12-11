@@ -101,6 +101,7 @@ func main() {
 	protected.POST("/sync/push", syncapi.HandlePush(db))
 	protected.POST("/sync/pull", syncapi.HandlePull(db))
 	teams.RegisterRoutes(protected, db)
+	teams.WatchPresence(db, live.Default)
 
 	addr := cfg.Host + ":" + cfg.Port
 

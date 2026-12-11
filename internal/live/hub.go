@@ -29,12 +29,16 @@ type subscriber struct {
 type Hub struct {
 	mu   sync.Mutex
 	subs map[uuid.UUID][]*subscriber
+	// Presence follows this hub's streams; its hooks run after mu is released.
+	Presence *Presence
 }
 
 // Default is the process-wide hub; tests swap it.
 var Default = NewHub()
 
-func NewHub() *Hub { return &Hub{subs: map[uuid.UUID][]*subscriber{}} }
+func NewHub() *Hub {
+	return &Hub{subs: map[uuid.UUID][]*subscriber{}, Presence: NewPresence()}
+}
 
 // Subscribe opens a stream for the user's device. The channel closes when the stream is ended
 // by the hub; cancel removes it (safe to call more than once).
@@ -42,25 +46,37 @@ func (h *Hub) Subscribe(userID uuid.UUID, deviceID string) (<-chan string, func(
 	s := &subscriber{device: deviceID, ch: make(chan string, streamBuffer)}
 	h.mu.Lock()
 	list := append(h.subs[userID], s)
+	var evicted *subscriber
 	if len(list) > maxStreamsPerUser {
-		h.closeLocked(list[0])
+		evicted = list[0]
+		h.closeLocked(evicted)
 		list = list[1:]
 	}
 	h.subs[userID] = list
 	h.mu.Unlock()
+	h.Presence.streamOpened(userID, deviceID)
+	if evicted != nil {
+		h.Presence.streamClosed(userID, evicted.device)
+	}
 	return s.ch, func() {
 		h.mu.Lock()
-		defer h.mu.Unlock()
 		h.closeLocked(s)
+		removed := false
 		list := h.subs[userID]
 		for i, x := range list {
 			if x == s {
 				h.subs[userID] = append(list[:i:i], list[i+1:]...)
+				removed = true
 				break
 			}
 		}
 		if len(h.subs[userID]) == 0 {
 			delete(h.subs, userID)
+		}
+		h.mu.Unlock()
+		// An evicted stream was already counted as closed.
+		if removed {
+			h.Presence.streamClosed(userID, deviceID)
 		}
 	}
 }

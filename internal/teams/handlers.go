@@ -91,7 +91,12 @@ func RegisterRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			}
 		}
 		if err := db.Transaction(func(tx *gorm.DB) error {
-			// Checked again here, with the actor's membership row locked until commit, so a demotion or removal waits for this write.
+			// Team row first, then the actor's membership: the order account purge takes them, so the two can't deadlock.
+			// Both stay locked until commit: concurrent rule changes compare against the saved value, and a demotion or removal waits.
+			var current models.Team
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("require_two_factor").Where("id = ? AND deleted_at IS NULL", teamID).Take(&current).Error; err != nil {
+				return err
+			}
 			role, err := RoleFor(tx.Clauses(clause.Locking{Strength: "UPDATE"}), teamID, actor)
 			if err != nil {
 				return err
@@ -100,10 +105,6 @@ func RegisterRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 				return errMemberPermission
 			}
 			if on := request.RequireTwoFactor; on != nil {
-				var current models.Team
-				if err := tx.Select("require_two_factor").Where("id = ? AND deleted_at IS NULL", teamID).Take(&current).Error; err != nil {
-					return err
-				}
 				// Only a real change is recorded, so retries don't fill the activity log.
 				if current.RequireTwoFactor != *on {
 					updates["require_two_factor"] = *on

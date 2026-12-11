@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/nhridoy/shetu-server/internal/audit"
 	"github.com/nhridoy/shetu-server/internal/models"
+	"github.com/nhridoy/shetu-server/internal/policy"
 )
 
 func enableTwoFactor(t *testing.T, f teamFixture, user uuid.UUID) {
@@ -105,7 +106,11 @@ func snapshotJSON(t *testing.T, f teamFixture, user uuid.UUID) struct {
 	Vaults  []map[string]any `json:"vaults"`
 } {
 	t.Helper()
-	snap, _, _, err := teamSyncSnapshot(f.db, user, nil)
+	has, err := policy.HasTwoFactor(f.db, user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, _, _, err := teamSyncSnapshot(f.db, user, has, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -143,17 +148,28 @@ func TestPolicySnapshotMarksBlocked(t *testing.T) {
 
 func TestPolicyNoEnvelopesWhileBlocked(t *testing.T) {
 	f, _ := blockedFixture(t)
-	envelopes, err := staleTeamEnvelopes(f.db, f.member, nil)
+	envelopes, err := staleTeamEnvelopes(f.db, f.member, false, nil)
 	if err != nil || len(envelopes) != 0 {
 		t.Fatalf("blocked: %v %v", envelopes, err)
 	}
 	enableTwoFactor(t, f, f.member)
-	envelopes, err = staleTeamEnvelopes(f.db, f.member, nil)
+	envelopes, err = staleTeamEnvelopes(f.db, f.member, true, nil)
 	if err != nil || len(envelopes) != 1 {
 		t.Fatalf("unblocked: %v %v", envelopes, err)
 	}
 	if snap := snapshotJSON(t, f, f.member); len(snap.Vaults) != 1 {
 		t.Fatalf("unblocked vaults: %v", snap.Vaults)
+	}
+}
+
+// The snapshot and the envelopes of one response follow one two-factor decision, even if
+// two-factor is confirmed while the response is being built.
+func TestPolicyEnvelopesFollowTheResponsesDecision(t *testing.T) {
+	f, _ := blockedFixture(t)
+	enableTwoFactor(t, f, f.member)
+	envelopes, err := staleTeamEnvelopes(f.db, f.member, false, nil)
+	if err != nil || len(envelopes) != 0 {
+		t.Fatalf("envelopes for a team the snapshot marked blocked: %v %v", envelopes, err)
 	}
 }
 

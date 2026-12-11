@@ -118,7 +118,13 @@ func registerTeamSyncRoute(protected *gin.RouterGroup, db *gorm.DB) {
 			}
 			cursor = &id
 		}
-		snapshot, nextCursor, hasMore, err := teamSyncSnapshot(db, actor, cursor)
+		// One two-factor decision for the whole response, so a team marked blocked never comes with its keys.
+		hasTwoFactor, err := policy.HasTwoFactor(db, actor)
+		if err != nil {
+			auth.Error(c, http.StatusInternalServerError, "TEAM_SYNC_FAILED", "could not read team snapshot")
+			return
+		}
+		snapshot, nextCursor, hasMore, err := teamSyncSnapshot(db, actor, hasTwoFactor, cursor)
 		if err != nil {
 			auth.Error(c, http.StatusInternalServerError, "TEAM_SYNC_FAILED", "could not read team snapshot")
 			return
@@ -129,7 +135,7 @@ func registerTeamSyncRoute(protected *gin.RouterGroup, db *gorm.DB) {
 			response.NextCursor = &value
 		}
 		response.HasMore = hasMore
-		response.Envelopes, err = staleTeamEnvelopes(db, actor, request.KnownVaultEpochs)
+		response.Envelopes, err = staleTeamEnvelopes(db, actor, hasTwoFactor, request.KnownVaultEpochs)
 		if err != nil {
 			auth.Error(c, http.StatusInternalServerError, "TEAM_SYNC_FAILED", "could not read team key envelopes")
 			return
@@ -676,7 +682,7 @@ type teamWire struct {
 	Blocked string `json:"blocked,omitempty"`
 }
 
-func teamSyncSnapshot(db *gorm.DB, actor uuid.UUID, cursor *uuid.UUID) (map[string]any, uuid.UUID, bool, error) {
+func teamSyncSnapshot(db *gorm.DB, actor uuid.UUID, hasTwoFactor bool, cursor *uuid.UUID) (map[string]any, uuid.UUID, bool, error) {
 	var memberships []models.TeamMember
 	if err := db.Where("user_id = ? AND state = ?", actor, "active").Find(&memberships).Error; err != nil {
 		return nil, uuid.Nil, false, err
@@ -722,11 +728,7 @@ func teamSyncSnapshot(db *gorm.DB, actor uuid.UUID, cursor *uuid.UUID) (map[stri
 			}
 		}
 		vaultTeamIDs := make([]uuid.UUID, 0, len(page))
-		// Read once and judged from the team rows above, so each team's flag and vaults agree.
-		hasTwoFactor, err := policy.HasTwoFactor(db, actor)
-		if err != nil {
-			return nil, uuid.Nil, false, err
-		}
+		// Judged from the team rows above, so each team's flag and vaults agree.
 		for _, team := range page {
 			blocked := policy.BlockedBy(team, hasTwoFactor)
 			if blocked == "" {
@@ -790,7 +792,7 @@ func teamSyncSnapshot(db *gorm.DB, actor uuid.UUID, cursor *uuid.UUID) (map[stri
 	return map[string]any{"teams": teams, "members": members, "invites": invites, "vaults": vaults, "revoked_team_ids": revokedTeamIDs, "deleted_vault_ids": deletedVaultIDs}, nextCursor, hasMore, nil
 }
 
-func staleTeamEnvelopes(db *gorm.DB, actor uuid.UUID, known []struct {
+func staleTeamEnvelopes(db *gorm.DB, actor uuid.UUID, hasTwoFactor bool, known []struct {
 	VaultID  uuid.UUID `json:"vault_id"`
 	KeyEpoch int       `json:"key_epoch"`
 }) ([]models.VaultKeyEnvelope, error) {
@@ -806,19 +808,13 @@ func staleTeamEnvelopes(db *gorm.DB, actor uuid.UUID, known []struct {
 	for _, member := range memberships {
 		ids = append(ids, member.TeamID)
 	}
-	if len(ids) > 0 {
-		hasTwoFactor, err := policy.HasTwoFactor(db, actor)
-		if err != nil {
+	if len(ids) > 0 && !hasTwoFactor {
+		// Without two-factor, teams that require it get no keys.
+		var strict []uuid.UUID
+		if err := db.Model(&models.Team{}).Where("id IN ? AND require_two_factor = ?", ids, true).Pluck("id", &strict).Error; err != nil {
 			return nil, err
 		}
-		if !hasTwoFactor {
-			// Without two-factor, teams that require it get no keys.
-			var strict []uuid.UUID
-			if err := db.Model(&models.Team{}).Where("id IN ? AND require_two_factor = ?", ids, true).Pluck("id", &strict).Error; err != nil {
-				return nil, err
-			}
-			ids = without(ids, strict)
-		}
+		ids = without(ids, strict)
 	}
 	if len(ids) == 0 {
 		return []models.VaultKeyEnvelope{}, nil

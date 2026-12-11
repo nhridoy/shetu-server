@@ -9,6 +9,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/nhridoy/shetu-server/internal/audit"
 	"github.com/nhridoy/shetu-server/internal/auth"
 	"github.com/nhridoy/shetu-server/internal/models"
 	teamsync "github.com/nhridoy/shetu-server/internal/sync"
@@ -109,7 +110,7 @@ func registerVaultRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 					return err
 				}
 			}
-			return nil
+			return audit.Record(tx, models.TeamAuditEvent{TeamID: teamID, ActorID: actor, Action: audit.VaultCreated, VaultID: &created.ID})
 		})
 		if err != nil {
 			if errors.Is(err, errInvalidGrantSet) {
@@ -195,7 +196,10 @@ func registerVaultRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			if err != nil {
 				return err
 			}
-			return tx.Create(&models.SyncChange{VaultID: vaultID, TableName: "vaults", RecordID: vaultID, Envelope: string(encoded)}).Error
+			if err := tx.Create(&models.SyncChange{VaultID: vaultID, TableName: "vaults", RecordID: vaultID, Envelope: string(encoded)}).Error; err != nil {
+				return err
+			}
+			return audit.Record(tx, models.TeamAuditEvent{TeamID: teamID, ActorID: actor, Action: audit.VaultRenamed, VaultID: &vaultID})
 		})
 		if err != nil {
 			if errors.Is(err, errMemberPermission) {
@@ -235,9 +239,14 @@ func registerVaultRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 		now := models.CanonicalUTCMillis(time.Now())
 		var changed *gorm.DB
 		err = teamsync.WithMutationBarrier(func() error {
-			changed = db.Model(&models.Vault{}).Where("id = ? AND team_id = ? AND deleted_at IS NULL", vaultID, teamID).
-				Updates(map[string]any{"deleted_at": now, "updated_at": now})
-			return changed.Error
+			return db.Transaction(func(tx *gorm.DB) error {
+				changed = tx.Model(&models.Vault{}).Where("id = ? AND team_id = ? AND deleted_at IS NULL", vaultID, teamID).
+					Updates(map[string]any{"deleted_at": now, "updated_at": now})
+				if changed.Error != nil || changed.RowsAffected == 0 {
+					return changed.Error
+				}
+				return audit.Record(tx, models.TeamAuditEvent{TeamID: teamID, ActorID: actor, Action: audit.VaultDeleted, VaultID: &vaultID})
+			})
 		})
 		if err != nil {
 			auth.Error(c, http.StatusInternalServerError, "VAULT_DELETE_FAILED", "could not delete shared vault")

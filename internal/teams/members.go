@@ -7,6 +7,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/nhridoy/shetu-server/internal/audit"
 	"github.com/nhridoy/shetu-server/internal/auth"
 	"github.com/nhridoy/shetu-server/internal/models"
 	teamsync "github.com/nhridoy/shetu-server/internal/sync"
@@ -59,7 +60,7 @@ func registerMemberRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			}
 			member.Role = request.Role
 			member.UpdatedAt = now
-			return nil
+			return audit.Record(tx, models.TeamAuditEvent{TeamID: teamID, ActorID: actor, Action: audit.MemberRoleChanged, SubjectUserID: &targetID, Detail: request.Role})
 		})
 		if err != nil {
 			if errors.Is(err, errMemberPermission) {
@@ -113,7 +114,12 @@ func registerMemberRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 					return errMemberPermission
 				}
 				now := models.CanonicalUTCMillis(time.Now())
-				return RemoveMemberTx(tx, teamID, targetID, now)
+				if err := RemoveMemberTx(tx, teamID, targetID, now); err != nil {
+					return err
+				}
+				event := removalEvent(teamID, actor, targetID)
+				event.ActorID = actor
+				return audit.Record(tx, *event)
 			})
 		})
 		if err != nil {

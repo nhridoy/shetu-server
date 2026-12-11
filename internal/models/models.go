@@ -19,6 +19,7 @@ func AutoMigrate(db *gorm.DB) error {
 		&TwoFactorBackupCode{},
 		&TwoFactorChallenge{},
 		&SecurityEvent{},
+		&TeamAuditEvent{},
 		&LoginNonce{},
 		&Vault{},
 		&Team{},

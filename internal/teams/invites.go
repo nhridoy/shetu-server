@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/nhridoy/shetu-server/internal/audit"
 	"github.com/nhridoy/shetu-server/internal/auth"
 	"github.com/nhridoy/shetu-server/internal/models"
 	"gorm.io/gorm"
@@ -191,7 +192,7 @@ func registerInviteRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 					return err
 				}
 			}
-			return nil
+			return audit.Record(tx, models.TeamAuditEvent{TeamID: invite.TeamID, ActorID: actor, Action: audit.InviteSent, SubjectUserID: &invite.RecipientUserID, Detail: invite.Role})
 		})
 		if err != nil {
 			if errors.Is(err, errAlreadyMember) || errors.Is(err, errPendingInvite) {
@@ -255,7 +256,10 @@ func registerInviteRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			if err := tx.Model(&invite).Updates(map[string]any{"state": "declined", "updated_at": models.CanonicalUTCMillis(time.Now())}).Error; err != nil {
 				return err
 			}
-			return tx.Where("team_id = ? AND recipient_user_id = ?", invite.TeamID, invite.RecipientUserID).Delete(&models.VaultKeyEnvelope{}).Error
+			if err := tx.Where("team_id = ? AND recipient_user_id = ?", invite.TeamID, invite.RecipientUserID).Delete(&models.VaultKeyEnvelope{}).Error; err != nil {
+				return err
+			}
+			return audit.Record(tx, models.TeamAuditEvent{TeamID: invite.TeamID, ActorID: recipient, Action: audit.InviteDeclined})
 		})
 		if err != nil {
 			if errors.Is(err, errWrongRecipient) || errors.Is(err, gorm.ErrRecordNotFound) {
@@ -307,7 +311,10 @@ func registerInviteRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			if err := tx.Model(&invite).Updates(map[string]any{"state": "cancelled", "updated_at": models.CanonicalUTCMillis(time.Now())}).Error; err != nil {
 				return err
 			}
-			return tx.Where("team_id = ? AND recipient_user_id = ?", teamID, invite.RecipientUserID).Delete(&models.VaultKeyEnvelope{}).Error
+			if err := tx.Where("team_id = ? AND recipient_user_id = ?", teamID, invite.RecipientUserID).Delete(&models.VaultKeyEnvelope{}).Error; err != nil {
+				return err
+			}
+			return audit.Record(tx, models.TeamAuditEvent{TeamID: teamID, ActorID: actor, Action: audit.InviteRevoked, SubjectUserID: &invite.RecipientUserID})
 		})
 		if err != nil {
 			if errors.Is(err, errInviteUnavailable) {
@@ -388,7 +395,10 @@ func registerInviteRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			if err := tx.Create(&member).Error; err != nil {
 				return err
 			}
-			return tx.Model(&invite).Updates(map[string]any{"state": "accepted", "updated_at": models.CanonicalUTCMillis(time.Now())}).Error
+			if err := tx.Model(&invite).Updates(map[string]any{"state": "accepted", "updated_at": models.CanonicalUTCMillis(time.Now())}).Error; err != nil {
+				return err
+			}
+			return audit.Record(tx, models.TeamAuditEvent{TeamID: invite.TeamID, ActorID: recipient, Action: audit.InviteAccepted})
 		})
 		if err != nil {
 			if errors.Is(err, errWrongRecipient) || errors.Is(err, gorm.ErrRecordNotFound) {

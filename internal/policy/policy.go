@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -143,4 +144,86 @@ func ParseAllowList(entries []string) ([]string, error) {
 		return nil, fmt.Errorf("at most %d addresses or ranges", MaxAllowedIPs)
 	}
 	return out, nil
+}
+
+// MaxForwardRules caps a team's port-forward destination list.
+const MaxForwardRules = 50
+
+// ParseForwardList checks and normalizes port-forward destinations written as host:port, where
+// host is a name, an address (IPv6 in brackets) or *, and port is 1-65535 or *. Entries are
+// trimmed, lowercased, deduplicated, blanks dropped. Apps enforce the list; the server only stores it.
+func ParseForwardList(entries []string) ([]string, error) {
+	if len(entries) > 4*MaxForwardRules {
+		return nil, fmt.Errorf("at most %d destinations", MaxForwardRules)
+	}
+	out := make([]string, 0, len(entries))
+	seen := map[string]bool{}
+	for _, raw := range entries {
+		entry := strings.ToLower(strings.TrimSpace(raw))
+		if entry == "" {
+			continue
+		}
+		key, ok := forwardRule(entry)
+		if !ok {
+			return nil, fmt.Errorf("%q is not host:port", entry)
+		}
+		if !seen[key] {
+			seen[key] = true
+			out = append(out, key)
+		}
+	}
+	if len(out) > MaxForwardRules {
+		return nil, fmt.Errorf("at most %d destinations", MaxForwardRules)
+	}
+	return out, nil
+}
+
+func forwardRule(entry string) (string, bool) {
+	cut := strings.LastIndex(entry, ":")
+	if cut <= 0 {
+		return "", false
+	}
+	host, port := entry[:cut], entry[cut+1:]
+	if port != "*" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
+			return "", false
+		}
+	}
+	switch {
+	case host == "*":
+	case strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]"):
+		addr, err := netip.ParseAddr(host[1 : len(host)-1])
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return "", false
+		}
+		host = "[" + addr.String() + "]"
+	default:
+		if addr, err := netip.ParseAddr(host); err == nil {
+			if !addr.Is4() {
+				return "", false // a bare IPv6 address is ambiguous with the port
+			}
+			host = addr.String()
+		} else if !validHostname(host) {
+			return "", false
+		}
+	}
+	return host + ":" + port, true
+}
+
+func validHostname(host string) bool {
+	if len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
+				return false
+			}
+		}
+	}
+	return true
 }

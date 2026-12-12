@@ -684,6 +684,8 @@ type teamWire struct {
 	Blocked string `json:"blocked,omitempty"`
 	// The team's address list, for owners and admins only.
 	AllowedIPs []string `json:"allowed_ips,omitempty"`
+	// Every member gets it: their apps enforce it.
+	ForwardAllowList []string `json:"forward_allow_list,omitempty"`
 }
 
 func teamSyncSnapshot(db *gorm.DB, actor uuid.UUID, hasTwoFactor bool, ip string, cursor *uuid.UUID) (map[string]any, uuid.UUID, bool, error) {
@@ -743,6 +745,9 @@ func teamSyncSnapshot(db *gorm.DB, actor uuid.UUID, hasTwoFactor bool, ip string
 			wire := teamWire{Team: team, OwnerDeletionScheduledFor: scheduled[team.OwnerID], Blocked: blocked}
 			if role := roles[team.ID]; team.AllowedIPs != "" && (role == "owner" || role == "admin") {
 				wire.AllowedIPs = strings.Split(team.AllowedIPs, "\n")
+			}
+			if team.RestrictForwards && team.ForwardAllowList != "" {
+				wire.ForwardAllowList = strings.Split(team.ForwardAllowList, "\n")
 			}
 			teams = append(teams, wire)
 		}

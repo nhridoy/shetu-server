@@ -18,6 +18,9 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// Far above the largest valid update (a name, the IP ranges and 50 forward rules).
+const teamPatchMaxBody = 64 << 10
+
 func userID(c *gin.Context) (uuid.UUID, bool) {
 	value, ok := c.Get("user_id")
 	if !ok {
@@ -61,8 +64,20 @@ func RegisterRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			Name             *string   `json:"name"`
 			RequireTwoFactor *bool     `json:"require_two_factor"`
 			AllowedIPs       *[]string `json:"allowed_ips"`
+			KeysOnly         *bool     `json:"keys_only"`
+			RequireJumpHost  *bool     `json:"require_jump_host"`
+			BlockExport      *bool     `json:"block_export"`
+			RestrictForwards *bool     `json:"restrict_forwards"`
+			ForwardAllowList *[]string `json:"forward_allow_list"`
 		}
-		if err := c.ShouldBindJSON(&request); err != nil || (request.Name == nil && request.RequireTwoFactor == nil && request.AllowedIPs == nil) {
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, teamPatchMaxBody)
+		bindErr := c.ShouldBindJSON(&request)
+		if _, ok := errors.AsType[*http.MaxBytesError](bindErr); ok {
+			auth.Error(c, http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "team update exceeds 64 KiB")
+			return
+		}
+		if bindErr != nil || (request.Name == nil && request.RequireTwoFactor == nil && request.AllowedIPs == nil &&
+			request.KeysOnly == nil && request.RequireJumpHost == nil && request.BlockExport == nil && request.RestrictForwards == nil && request.ForwardAllowList == nil) {
 			auth.Error(c, http.StatusBadRequest, "VALIDATION_ERROR", "nothing to change")
 			return
 		}
@@ -106,11 +121,20 @@ func RegisterRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 				return
 			}
 		}
+		var forwardAllowList string
+		if request.ForwardAllowList != nil {
+			list, err := policy.ParseForwardList(*request.ForwardAllowList)
+			if err != nil {
+				auth.Error(c, http.StatusBadRequest, "VALIDATION_ERROR", err.Error())
+				return
+			}
+			forwardAllowList = strings.Join(list, "\n")
+		}
 		if err := db.Transaction(func(tx *gorm.DB) error {
 			// Team row first, then the actor's membership: the order account purge takes them, so the two can't deadlock.
 			// Both stay locked until commit: concurrent rule changes compare against the saved value, and a demotion or removal waits.
 			var current models.Team
-			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("require_two_factor", "allowed_ips").Where("id = ? AND deleted_at IS NULL", teamID).Take(&current).Error; err != nil {
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("require_two_factor", "allowed_ips", "keys_only", "require_jump_host", "block_export", "restrict_forwards", "forward_allow_list").Where("id = ? AND deleted_at IS NULL", teamID).Take(&current).Error; err != nil {
 				return err
 			}
 			role, err := RoleFor(tx.Clauses(clause.Locking{Strength: "UPDATE"}), teamID, actor)
@@ -136,6 +160,40 @@ func RegisterRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 				detail := "allowed_ips=off"
 				if allowedIPs != "" {
 					detail = fmt.Sprintf("allowed_ips=%d", strings.Count(allowedIPs, "\n")+1)
+				}
+				events = append(events, models.TeamAuditEvent{TeamID: teamID, ActorID: actor, Action: audit.PolicyChanged, Detail: detail})
+			}
+			for _, rule := range []struct {
+				column  string
+				want    *bool
+				current bool
+			}{
+				{"keys_only", request.KeysOnly, current.KeysOnly},
+				{"require_jump_host", request.RequireJumpHost, current.RequireJumpHost},
+				{"block_export", request.BlockExport, current.BlockExport},
+			} {
+				if rule.want != nil && *rule.want != rule.current {
+					updates[rule.column] = *rule.want
+					events = append(events, models.TeamAuditEvent{TeamID: teamID, ActorID: actor, Action: audit.PolicyChanged, Detail: rule.column + "=" + onOff(*rule.want)})
+				}
+			}
+			// A list sent alone turns the restriction on; restrict_forwards=false lifts it and keeps the list.
+			restrict, list := current.RestrictForwards, current.ForwardAllowList
+			if request.ForwardAllowList != nil {
+				restrict, list = true, forwardAllowList
+			}
+			if request.RestrictForwards != nil {
+				restrict = *request.RestrictForwards
+			}
+			if restrict != current.RestrictForwards || list != current.ForwardAllowList {
+				updates["restrict_forwards"], updates["forward_allow_list"] = restrict, list
+				entries := len(strings.FieldsFunc(list, func(r rune) bool { return r == '\n' }))
+				detail := fmt.Sprintf("forwards=%d", entries)
+				if !restrict && current.RestrictForwards {
+					detail = "forwards=off"
+				} else if !restrict {
+					// The saved list changed while the restriction stays lifted.
+					detail = fmt.Sprintf("forward_list=%d", entries)
 				}
 				events = append(events, models.TeamAuditEvent{TeamID: teamID, ActorID: actor, Action: audit.PolicyChanged, Detail: detail})
 			}
@@ -315,4 +373,11 @@ func RegisterRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 		}
 		auth.Success(c, http.StatusOK, teams)
 	})
+}
+
+func onOff(on bool) string {
+	if on {
+		return "on"
+	}
+	return "off"
 }

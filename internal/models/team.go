@@ -13,10 +13,17 @@ type Team struct {
 	// Members without two-factor sign-in get no vault data while this is on.
 	RequireTwoFactor bool `gorm:"not null;default:false" json:"require_two_factor"`
 	// Normalized prefixes, one per line; empty means any address. Sent to owners and admins only.
-	AllowedIPs string  `gorm:"type:text;not null;default:''" json:"-"`
-	CreatedAt  string  `gorm:"not null" json:"created_at"`
-	UpdatedAt  string  `gorm:"not null" json:"updated_at"`
-	DeletedAt  *string `gorm:"index" json:"deleted_at,omitempty"`
+	AllowedIPs string `gorm:"type:text;not null;default:''" json:"-"`
+	// Guard rails the apps enforce on hosts in the team's vaults; host data is end-to-end encrypted.
+	KeysOnly         bool `gorm:"not null;default:false" json:"keys_only"`
+	RequireJumpHost  bool `gorm:"not null;default:false" json:"require_jump_host"`
+	BlockExport      bool `gorm:"not null;default:false" json:"block_export"`
+	RestrictForwards bool `gorm:"not null;default:false" json:"restrict_forwards"`
+	// host:port destinations, one per line, allowed while RestrictForwards is on; empty allows none.
+	ForwardAllowList string  `gorm:"type:text;not null;default:''" json:"-"`
+	CreatedAt        string  `gorm:"not null" json:"created_at"`
+	UpdatedAt        string  `gorm:"not null" json:"updated_at"`
+	DeletedAt        *string `gorm:"index" json:"deleted_at,omitempty"`
 }
 
 func (m *Team) BeforeCreate(_ *gorm.DB) error {

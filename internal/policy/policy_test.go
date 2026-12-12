@@ -110,3 +110,30 @@ func TestBlockedBy(t *testing.T) {
 		t.Fatal("codes")
 	}
 }
+
+func TestParseForwardList(t *testing.T) {
+	got, err := ParseForwardList([]string{" DB.internal:5432 ", "10.0.0.7:*", "*:443", "[2001:DB8::1]:22", "db.internal:5432", ""})
+	want := []string{"db.internal:5432", "10.0.0.7:*", "*:443", "[2001:db8::1]:22"}
+	if err != nil || strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("got %v %v, want %v", got, err, want)
+	}
+	for _, bad := range []string{"db.internal", "db:0", "db:65536", "db:http", "2001:db8::1:22", "[nope]:22", "bad host:22", ":22", "*.example.com:22"} {
+		if _, err := ParseForwardList([]string{bad}); err == nil {
+			t.Fatalf("accepted %q", bad)
+		}
+	}
+	many := make([]string, MaxForwardRules+1)
+	for i := range many {
+		many[i] = fmt.Sprintf("10.0.0.%d:22", i)
+	}
+	if _, err := ParseForwardList(many); err == nil {
+		t.Fatal("accepted too many entries")
+	}
+	same := make([]string, 4*MaxForwardRules+1)
+	for i := range same {
+		same[i] = "db:22"
+	}
+	if _, err := ParseForwardList(same); err == nil {
+		t.Fatal("accepted an oversized request of duplicates")
+	}
+}

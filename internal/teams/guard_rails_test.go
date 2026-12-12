@@ -82,6 +82,11 @@ func TestGuardRailsReachEveryMember(t *testing.T) {
 	f.db.Model(&models.Team{}).Where("id = ?", f.team).Update("restrict_forwards", false)
 	teams, _, _ = snapshotFrom(t, f, f.member, "192.0.2.1")
 	if _, sent := teams[0]["forward_allow_list"]; sent {
-		t.Fatalf("list sent while unrestricted: %v", teams[0])
+		t.Fatalf("list sent to a member while unrestricted: %v", teams[0])
+	}
+	// Managers still see it, so turning the limit back on shows what it will enforce.
+	teams, _, _ = snapshotFrom(t, f, f.owner, "192.0.2.1")
+	if list, _ := teams[0]["forward_allow_list"].([]any); len(list) != 1 {
+		t.Fatalf("owner list while unrestricted: %v", teams[0])
 	}
 }

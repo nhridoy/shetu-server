@@ -99,7 +99,7 @@ func registerTeamSyncRoute(protected *gin.RouterGroup, db *gorm.DB) {
 				auth.Error(c, http.StatusBadRequest, "VALIDATION_ERROR", "invalid team operation")
 				return
 			}
-			result, err := applyTeamSyncOperation(db, actor, operation)
+			result, err := applyTeamSyncOperation(db, actor, c.ClientIP(), operation)
 			if err != nil {
 				signal()
 				auth.Error(c, http.StatusInternalServerError, "TEAM_SYNC_FAILED", "could not apply team sync operation")
@@ -124,7 +124,7 @@ func registerTeamSyncRoute(protected *gin.RouterGroup, db *gorm.DB) {
 			auth.Error(c, http.StatusInternalServerError, "TEAM_SYNC_FAILED", "could not read team snapshot")
 			return
 		}
-		snapshot, nextCursor, hasMore, err := teamSyncSnapshot(db, actor, hasTwoFactor, cursor)
+		snapshot, nextCursor, hasMore, err := teamSyncSnapshot(db, actor, hasTwoFactor, c.ClientIP(), cursor)
 		if err != nil {
 			auth.Error(c, http.StatusInternalServerError, "TEAM_SYNC_FAILED", "could not read team snapshot")
 			return
@@ -135,7 +135,7 @@ func registerTeamSyncRoute(protected *gin.RouterGroup, db *gorm.DB) {
 			response.NextCursor = &value
 		}
 		response.HasMore = hasMore
-		response.Envelopes, err = staleTeamEnvelopes(db, actor, hasTwoFactor, request.KnownVaultEpochs)
+		response.Envelopes, err = staleTeamEnvelopes(db, actor, hasTwoFactor, c.ClientIP(), request.KnownVaultEpochs)
 		if err != nil {
 			auth.Error(c, http.StatusInternalServerError, "TEAM_SYNC_FAILED", "could not read team key envelopes")
 			return
@@ -150,7 +150,7 @@ const auditFailed = "AUDIT_FAILED"
 
 var errAuditFailed = errors.New("could not record audit entry")
 
-func applyTeamSyncOperation(db *gorm.DB, actor uuid.UUID, operation teamSyncOperation) (teamSyncResult, error) {
+func applyTeamSyncOperation(db *gorm.DB, actor uuid.UUID, ip string, operation teamSyncOperation) (teamSyncResult, error) {
 	result := teamSyncResult{OperationID: operation.OperationID}
 	err := db.Transaction(func(tx *gorm.DB) error {
 		var previous models.TeamSyncOperation
@@ -159,7 +159,7 @@ func applyTeamSyncOperation(db *gorm.DB, actor uuid.UUID, operation teamSyncOper
 		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
-		message, code := applyTeamSyncMutation(tx, actor, operation)
+		message, code := applyTeamSyncMutation(tx, actor, ip, operation)
 		if code == auditFailed {
 			// Roll the change back and store no outcome, so the operation can be retried.
 			return errAuditFailed
@@ -186,7 +186,7 @@ func applyTeamSyncOperation(db *gorm.DB, actor uuid.UUID, operation teamSyncOper
 	return result, err
 }
 
-func applyTeamSyncMutation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOperation) (string, string) {
+func applyTeamSyncMutation(tx *gorm.DB, actor uuid.UUID, ip string, operation teamSyncOperation) (string, string) {
 	var payload map[string]json.RawMessage
 	if json.Unmarshal(operation.Payload, &payload) != nil {
 		return "invalid operation payload", "VALIDATION_ERROR"
@@ -556,7 +556,7 @@ func applyTeamSyncMutation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOpera
 			event = &models.TeamAuditEvent{TeamID: invite.TeamID, Action: audit.InviteDeclined}
 		}
 	case "vault.rotate":
-		return applyTeamVaultRotation(tx, actor, operation, payload, readID, now)
+		return applyTeamVaultRotation(tx, actor, ip, operation, payload, readID, now)
 	default:
 		return "operation is not supported by this sync version", "UNSUPPORTED_OPERATION"
 	}
@@ -577,7 +577,7 @@ func removalEvent(teamID, actor, userID uuid.UUID) *models.TeamAuditEvent {
 	return &models.TeamAuditEvent{TeamID: teamID, Action: audit.MemberRemoved, SubjectUserID: &userID}
 }
 
-func applyTeamVaultRotation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOperation, payload map[string]json.RawMessage, readID func(string) (uuid.UUID, bool), now string) (string, string) {
+func applyTeamVaultRotation(tx *gorm.DB, actor uuid.UUID, ip string, operation teamSyncOperation, payload map[string]json.RawMessage, readID func(string) (uuid.UUID, bool), now string) (string, string) {
 	vaultID, ok := readID("vault_id")
 	if !ok {
 		return "invalid shared vault ID", "VALIDATION_ERROR"
@@ -592,9 +592,10 @@ func applyTeamVaultRotation(tx *gorm.DB, actor uuid.UUID, operation teamSyncOper
 	if !ok {
 		return "invalid rotation ID", "VALIDATION_ERROR"
 	}
-	vault, err := rotationVault(tx, vaultID, actor)
-	if errors.Is(err, errPolicyBlocked) {
-		return "this team requires two-factor sign-in", policy.Code
+	vault, err := rotationVault(tx, vaultID, actor, ip)
+	var blocked policyBlocked
+	if errors.As(err, &blocked) {
+		return policy.MessageFor(blocked.reason), policy.CodeFor(blocked.reason)
 	}
 	if err != nil {
 		return "team management required", "FORBIDDEN"
@@ -681,16 +682,20 @@ type teamWire struct {
 	OwnerDeletionScheduledFor string `json:"owner_deletion_scheduled_for,omitempty"`
 	// Why this member gets no vault data for the team (see internal/policy); empty when they do.
 	Blocked string `json:"blocked,omitempty"`
+	// The team's address list, for owners and admins only.
+	AllowedIPs []string `json:"allowed_ips,omitempty"`
 }
 
-func teamSyncSnapshot(db *gorm.DB, actor uuid.UUID, hasTwoFactor bool, cursor *uuid.UUID) (map[string]any, uuid.UUID, bool, error) {
+func teamSyncSnapshot(db *gorm.DB, actor uuid.UUID, hasTwoFactor bool, ip string, cursor *uuid.UUID) (map[string]any, uuid.UUID, bool, error) {
 	var memberships []models.TeamMember
 	if err := db.Where("user_id = ? AND state = ?", actor, "active").Find(&memberships).Error; err != nil {
 		return nil, uuid.Nil, false, err
 	}
 	teamIDs := make([]uuid.UUID, 0, len(memberships))
+	roles := make(map[uuid.UUID]string, len(memberships))
 	for _, member := range memberships {
 		teamIDs = append(teamIDs, member.TeamID)
+		roles[member.TeamID] = member.Role
 	}
 	allTeamIDs := append([]uuid.UUID(nil), teamIDs...)
 	teams := make([]teamWire, 0)
@@ -731,11 +736,15 @@ func teamSyncSnapshot(db *gorm.DB, actor uuid.UUID, hasTwoFactor bool, cursor *u
 		vaultTeamIDs := make([]uuid.UUID, 0, len(page))
 		// Judged from the team rows above, so each team's flag and vaults agree.
 		for _, team := range page {
-			blocked := policy.BlockedBy(team, hasTwoFactor)
+			blocked := policy.BlockedBy(team, hasTwoFactor, ip)
 			if blocked == "" {
 				vaultTeamIDs = append(vaultTeamIDs, team.ID)
 			}
-			teams = append(teams, teamWire{Team: team, OwnerDeletionScheduledFor: scheduled[team.OwnerID], Blocked: blocked})
+			wire := teamWire{Team: team, OwnerDeletionScheduledFor: scheduled[team.OwnerID], Blocked: blocked}
+			if role := roles[team.ID]; team.AllowedIPs != "" && (role == "owner" || role == "admin") {
+				wire.AllowedIPs = strings.Split(team.AllowedIPs, "\n")
+			}
+			teams = append(teams, wire)
 		}
 		if len(pageIDs) == 0 {
 			teamIDs = nil
@@ -793,7 +802,7 @@ func teamSyncSnapshot(db *gorm.DB, actor uuid.UUID, hasTwoFactor bool, cursor *u
 	return map[string]any{"teams": teams, "members": members, "invites": invites, "vaults": vaults, "revoked_team_ids": revokedTeamIDs, "deleted_vault_ids": deletedVaultIDs}, nextCursor, hasMore, nil
 }
 
-func staleTeamEnvelopes(db *gorm.DB, actor uuid.UUID, hasTwoFactor bool, known []struct {
+func staleTeamEnvelopes(db *gorm.DB, actor uuid.UUID, hasTwoFactor bool, ip string, known []struct {
 	VaultID  uuid.UUID `json:"vault_id"`
 	KeyEpoch int       `json:"key_epoch"`
 }) ([]models.VaultKeyEnvelope, error) {
@@ -809,13 +818,19 @@ func staleTeamEnvelopes(db *gorm.DB, actor uuid.UUID, hasTwoFactor bool, known [
 	for _, member := range memberships {
 		ids = append(ids, member.TeamID)
 	}
-	if len(ids) > 0 && !hasTwoFactor {
-		// Without two-factor, teams that require it get no keys.
-		var strict []uuid.UUID
-		if err := db.Model(&models.Team{}).Where("id IN ? AND require_two_factor = ?", ids, true).Pluck("id", &strict).Error; err != nil {
+	if len(ids) > 0 {
+		// Teams whose policy holds back this member get no keys, judged as in the snapshot.
+		var rules []models.Team
+		if err := db.Select("id", "require_two_factor", "allowed_ips").Where("id IN ?", ids).Find(&rules).Error; err != nil {
 			return nil, err
 		}
-		ids = without(ids, strict)
+		held := make([]uuid.UUID, 0)
+		for _, team := range rules {
+			if policy.BlockedBy(team, hasTwoFactor, ip) != "" {
+				held = append(held, team.ID)
+			}
+		}
+		ids = without(ids, held)
 	}
 	if len(ids) == 0 {
 		return []models.VaultKeyEnvelope{}, nil

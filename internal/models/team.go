@@ -11,10 +11,12 @@ type Team struct {
 	OwnerID uuid.UUID `gorm:"type:uuid;not null;index" json:"owner_id"`
 	Name    string    `gorm:"not null" json:"name"`
 	// Members without two-factor sign-in get no vault data while this is on.
-	RequireTwoFactor bool    `gorm:"not null;default:false" json:"require_two_factor"`
-	CreatedAt        string  `gorm:"not null" json:"created_at"`
-	UpdatedAt        string  `gorm:"not null" json:"updated_at"`
-	DeletedAt        *string `gorm:"index" json:"deleted_at,omitempty"`
+	RequireTwoFactor bool `gorm:"not null;default:false" json:"require_two_factor"`
+	// Normalized prefixes, one per line; empty means any address. Sent to owners and admins only.
+	AllowedIPs string  `gorm:"type:text;not null;default:''" json:"-"`
+	CreatedAt  string  `gorm:"not null" json:"created_at"`
+	UpdatedAt  string  `gorm:"not null" json:"updated_at"`
+	DeletedAt  *string `gorm:"index" json:"deleted_at,omitempty"`
 }
 
 func (m *Team) BeforeCreate(_ *gorm.DB) error {

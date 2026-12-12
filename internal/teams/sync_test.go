@@ -188,7 +188,7 @@ func TestTeamSyncSnapshotReportsOwnerDeletion(t *testing.T) {
 	}
 
 	teamEntryFor := func(actor uuid.UUID) map[string]any {
-		snap, _, _, err := teamSyncSnapshot(db, actor, false, nil)
+		snap, _, _, err := teamSyncSnapshot(db, actor, false, "", nil)
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -110,7 +110,7 @@ func snapshotJSON(t *testing.T, f teamFixture, user uuid.UUID) struct {
 	if err != nil {
 		t.Fatal(err)
 	}
-	snap, _, _, err := teamSyncSnapshot(f.db, user, has, nil)
+	snap, _, _, err := teamSyncSnapshot(f.db, user, has, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,12 +148,12 @@ func TestPolicySnapshotMarksBlocked(t *testing.T) {
 
 func TestPolicyNoEnvelopesWhileBlocked(t *testing.T) {
 	f, _ := blockedFixture(t)
-	envelopes, err := staleTeamEnvelopes(f.db, f.member, false, nil)
+	envelopes, err := staleTeamEnvelopes(f.db, f.member, false, "", nil)
 	if err != nil || len(envelopes) != 0 {
 		t.Fatalf("blocked: %v %v", envelopes, err)
 	}
 	enableTwoFactor(t, f, f.member)
-	envelopes, err = staleTeamEnvelopes(f.db, f.member, true, nil)
+	envelopes, err = staleTeamEnvelopes(f.db, f.member, true, "", nil)
 	if err != nil || len(envelopes) != 1 {
 		t.Fatalf("unblocked: %v %v", envelopes, err)
 	}
@@ -167,7 +167,7 @@ func TestPolicyNoEnvelopesWhileBlocked(t *testing.T) {
 func TestPolicyEnvelopesFollowTheResponsesDecision(t *testing.T) {
 	f, _ := blockedFixture(t)
 	enableTwoFactor(t, f, f.member)
-	envelopes, err := staleTeamEnvelopes(f.db, f.member, false, nil)
+	envelopes, err := staleTeamEnvelopes(f.db, f.member, false, "", nil)
 	if err != nil || len(envelopes) != 0 {
 		t.Fatalf("envelopes for a team the snapshot marked blocked: %v %v", envelopes, err)
 	}
@@ -213,7 +213,7 @@ func TestPolicyTeamSyncRotationSaysWhy(t *testing.T) {
 	}
 	ids := map[string]uuid.UUID{"vault_id": vault, "rotation_id": uuid.New()}
 	readID := func(key string) (uuid.UUID, bool) { id, ok := ids[key]; return id, ok }
-	if _, code := applyTeamVaultRotation(f.db, f.member, teamSyncOperation{}, payload, readID, "now"); code != "TWO_FACTOR_REQUIRED" {
+	if _, code := applyTeamVaultRotation(f.db, f.member, "", teamSyncOperation{}, payload, readID, "now"); code != "TWO_FACTOR_REQUIRED" {
 		t.Fatalf("code: %s", code)
 	}
 }

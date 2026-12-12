@@ -2,6 +2,7 @@ package teams
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -57,10 +58,11 @@ func RegisterRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			return
 		}
 		var request struct {
-			Name             *string `json:"name"`
-			RequireTwoFactor *bool   `json:"require_two_factor"`
+			Name             *string   `json:"name"`
+			RequireTwoFactor *bool     `json:"require_two_factor"`
+			AllowedIPs       *[]string `json:"allowed_ips"`
 		}
-		if err := c.ShouldBindJSON(&request); err != nil || (request.Name == nil && request.RequireTwoFactor == nil) {
+		if err := c.ShouldBindJSON(&request); err != nil || (request.Name == nil && request.RequireTwoFactor == nil && request.AllowedIPs == nil) {
 			auth.Error(c, http.StatusBadRequest, "VALIDATION_ERROR", "nothing to change")
 			return
 		}
@@ -90,11 +92,25 @@ func RegisterRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 				}
 			}
 		}
+		var allowedIPs string
+		if request.AllowedIPs != nil {
+			list, err := policy.ParseAllowList(*request.AllowedIPs)
+			if err != nil {
+				auth.Error(c, http.StatusBadRequest, "VALIDATION_ERROR", err.Error())
+				return
+			}
+			allowedIPs = strings.Join(list, "\n")
+			// The one setting a list must be inside it; clearing it never needs that.
+			if ip := c.ClientIP(); !policy.AllowedFrom(allowedIPs, ip) {
+				auth.Error(c, http.StatusConflict, "IP_NOT_IN_LIST", "add the address you are using now ("+ip+") to the list")
+				return
+			}
+		}
 		if err := db.Transaction(func(tx *gorm.DB) error {
 			// Team row first, then the actor's membership: the order account purge takes them, so the two can't deadlock.
 			// Both stay locked until commit: concurrent rule changes compare against the saved value, and a demotion or removal waits.
 			var current models.Team
-			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("require_two_factor").Where("id = ? AND deleted_at IS NULL", teamID).Take(&current).Error; err != nil {
+			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Select("require_two_factor", "allowed_ips").Where("id = ? AND deleted_at IS NULL", teamID).Take(&current).Error; err != nil {
 				return err
 			}
 			role, err := RoleFor(tx.Clauses(clause.Locking{Strength: "UPDATE"}), teamID, actor)
@@ -114,6 +130,14 @@ func RegisterRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 					}
 					events = append(events, models.TeamAuditEvent{TeamID: teamID, ActorID: actor, Action: audit.PolicyChanged, Detail: detail})
 				}
+			}
+			if request.AllowedIPs != nil && current.AllowedIPs != allowedIPs {
+				updates["allowed_ips"] = allowedIPs
+				detail := "allowed_ips=off"
+				if allowedIPs != "" {
+					detail = fmt.Sprintf("allowed_ips=%d", strings.Count(allowedIPs, "\n")+1)
+				}
+				events = append(events, models.TeamAuditEvent{TeamID: teamID, ActorID: actor, Action: audit.PolicyChanged, Detail: detail})
 			}
 			res := tx.Model(&models.Team{}).Where("id = ? AND deleted_at IS NULL", teamID).Updates(updates)
 			if res.Error != nil {

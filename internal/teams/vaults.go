@@ -148,7 +148,7 @@ func registerVaultRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			return
 		}
 		vaults := make([]models.Vault, 0)
-		blocked, err := policy.Blocked(db, teamID, actor)
+		blocked, err := policy.Blocked(db, teamID, actor, c.ClientIP())
 		if err != nil {
 			auth.Error(c, http.StatusInternalServerError, "TEAM_LOOKUP_FAILED", "team lookup failed")
 			return
@@ -294,11 +294,11 @@ func registerVaultRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			auth.Error(c, http.StatusForbidden, "FORBIDDEN", "vault access denied")
 			return
 		}
-		if blocked, err := policy.Blocked(db, *vault.TeamID, actor); err != nil {
+		if blocked, err := policy.Blocked(db, *vault.TeamID, actor, c.ClientIP()); err != nil {
 			auth.Error(c, http.StatusInternalServerError, "TEAM_LOOKUP_FAILED", "team lookup failed")
 			return
 		} else if blocked != "" {
-			auth.Error(c, policy.Status, policy.Code, "this team requires two-factor sign-in")
+			auth.Error(c, policy.Status, policy.CodeFor(blocked), policy.MessageFor(blocked))
 			return
 		}
 		var envelope models.VaultKeyEnvelope

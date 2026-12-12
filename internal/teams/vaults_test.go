@@ -209,7 +209,7 @@ func TestTeamVaultCreateLocksTeamAndRefusesMissingTeam(t *testing.T) {
 	}
 	syncCreate := func(vaultID uuid.UUID) teamSyncResult {
 		payload, _ := json.Marshal(map[string]any{"vault_id": vaultID, "team_id": teamID, "name": "Synced", "envelopes": envelopes(vaultID)})
-		result, err := applyTeamSyncOperation(db, owner, teamSyncOperation{OperationID: uuid.New(), Type: "vault.create", Payload: payload})
+		result, err := applyTeamSyncOperation(db, owner, "", teamSyncOperation{OperationID: uuid.New(), Type: "vault.create", Payload: payload})
 		if err != nil {
 			t.Fatal(err)
 		}

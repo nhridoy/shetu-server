@@ -154,7 +154,7 @@ func rotationRecord(tx *gorm.DB, table string, id uuid.UUID) (map[string]any, er
 	err = json.Unmarshal(encoded, &record)
 	return record, err
 }
-func rotationVault(tx *gorm.DB, vaultID, actor uuid.UUID) (models.Vault, error) {
+func rotationVault(tx *gorm.DB, vaultID, actor uuid.UUID, ip string) (models.Vault, error) {
 	var vault models.Vault
 	if err := tx.Where("id = ? AND deleted_at IS NULL", vaultID).Take(&vault).Error; err != nil {
 		return vault, err
@@ -170,20 +170,21 @@ func rotationVault(tx *gorm.DB, vaultID, actor uuid.UUID) (models.Vault, error) 
 		return vault, errMemberPermission
 	}
 	// Rotation reads every encrypted row: not for a member a team policy holds back.
-	if blocked, err := policy.Blocked(tx, *vault.TeamID, actor); err != nil {
+	if blocked, err := policy.Blocked(tx, *vault.TeamID, actor, ip); err != nil {
 		return vault, err
 	} else if blocked != "" {
-		return vault, errPolicyBlocked
+		return vault, policyBlocked{blocked}
 	}
 	return vault, nil
 }
 func rotationError(c *gin.Context, err error) {
 	status, code := http.StatusInternalServerError, "ROTATION_FAILED"
+	var blocked policyBlocked
 	switch {
 	case errors.Is(err, errMemberPermission):
 		status, code = http.StatusForbidden, "FORBIDDEN"
-	case errors.Is(err, errPolicyBlocked):
-		status, code = policy.Status, policy.Code
+	case errors.As(err, &blocked):
+		status, code = policy.Status, policy.CodeFor(blocked.reason)
 	case errors.Is(err, gorm.ErrRecordNotFound):
 		status, code = http.StatusNotFound, "VAULT_NOT_FOUND"
 	case errors.Is(err, errRotationInvalid):
@@ -205,7 +206,7 @@ func registerRotationRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			c.Status(http.StatusBadRequest)
 			return
 		}
-		vault, err := rotationVault(db, vaultID, actor)
+		vault, err := rotationVault(db, vaultID, actor, c.ClientIP())
 		if err != nil {
 			rotationError(c, err)
 			return
@@ -256,7 +257,7 @@ func registerRotationRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			return
 		}
 		err = db.Transaction(func(tx *gorm.DB) error {
-			vault, err := rotationVault(tx, vaultID, actor)
+			vault, err := rotationVault(tx, vaultID, actor, c.ClientIP())
 			if err != nil {
 				return err
 			}
@@ -330,7 +331,7 @@ func registerRotationRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 		}
 		err = teamsync.WithMutationBarrier(func() error {
 			return db.Transaction(func(tx *gorm.DB) error {
-				vault, err := rotationVault(tx, vaultID, actor)
+				vault, err := rotationVault(tx, vaultID, actor, c.ClientIP())
 				if err != nil {
 					return err
 				}

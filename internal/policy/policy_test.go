@@ -64,6 +64,14 @@ func TestParseAllowList(t *testing.T) {
 	if _, err := ParseAllowList(many); err == nil {
 		t.Fatal("accepted too many entries")
 	}
+	// Refused before parsing, even when the entries would collapse into one.
+	same := make([]string, 4*MaxAllowedIPs+1)
+	for i := range same {
+		same[i] = "10.0.0.1"
+	}
+	if _, err := ParseAllowList(same); err == nil {
+		t.Fatal("accepted an oversized request of duplicates")
+	}
 }
 
 func TestAllowedFrom(t *testing.T) {

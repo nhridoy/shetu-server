@@ -101,6 +101,10 @@ func AllowedFrom(list, ip string) bool {
 // ParseAllowList checks and normalizes entries (single addresses or CIDR ranges): trimmed,
 // masked, deduplicated, blanks dropped.
 func ParseAllowList(entries []string) ([]string, error) {
+	// Room for blanks and repeats, but no parsing of arbitrarily large requests.
+	if len(entries) > 4*MaxAllowedIPs {
+		return nil, fmt.Errorf("at most %d addresses or ranges", MaxAllowedIPs)
+	}
 	out := make([]string, 0, len(entries))
 	seen := map[string]bool{}
 	for _, raw := range entries {

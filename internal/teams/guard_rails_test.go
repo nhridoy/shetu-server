@@ -42,9 +42,28 @@ func TestGuardRailsOwnerSetsAndClears(t *testing.T) {
 	if !team.KeysOnly || !team.RequireJumpHost || !team.BlockExport || !team.RestrictForwards || team.ForwardAllowList != "db.internal:5432\n10.0.0.7:*" {
 		t.Fatalf("stored: %+v", team)
 	}
-	// Restricting with an empty list allows no forwards; lifting the restriction keeps the list.
+	// Lifting the restriction keeps the list; editing it while lifted is still recorded.
+	if code, out := f.patchTeam(f.owner, map[string]any{"restrict_forwards": false}); code != http.StatusOK {
+		t.Fatalf("lift: %d %v", code, out)
+	}
+	f.db.First(&team, "id = ?", f.team)
+	if team.RestrictForwards || team.ForwardAllowList != "db.internal:5432\n10.0.0.7:*" {
+		t.Fatalf("lifted: %+v", team)
+	}
+	if code, out := f.patchTeam(f.owner, map[string]any{"forward_allow_list": []string{"db:22"}, "restrict_forwards": false}); code != http.StatusOK {
+		t.Fatalf("edit while lifted: %d %v", code, out)
+	}
+	f.db.First(&team, "id = ?", f.team)
+	if team.RestrictForwards || team.ForwardAllowList != "db:22" {
+		t.Fatalf("edited while lifted: %+v", team)
+	}
+	// Restricting with an empty list allows no forwards.
 	if code, out := f.patchTeam(f.owner, map[string]any{"forward_allow_list": []string{}}); code != http.StatusOK {
 		t.Fatalf("empty list: %d %v", code, out)
+	}
+	f.db.First(&team, "id = ?", f.team)
+	if !team.RestrictForwards || team.ForwardAllowList != "" {
+		t.Fatalf("empty list stored: %+v", team)
 	}
 	off := map[string]any{"keys_only": false, "require_jump_host": false, "block_export": false, "restrict_forwards": false}
 	if code, out := f.patchTeam(f.owner, off); code != http.StatusOK {
@@ -56,7 +75,7 @@ func TestGuardRailsOwnerSetsAndClears(t *testing.T) {
 	}
 	want := []string{
 		"keys_only=on", "require_jump_host=on", "block_export=on", "forwards=2",
-		"forwards=0",
+		"forwards=off", "forward_list=1", "forwards=0",
 		"keys_only=off", "require_jump_host=off", "block_export=off", "forwards=off",
 	}
 	if got := policyDetails(t, f); strings.Join(got, ",") != strings.Join(want, ",") {
@@ -88,5 +107,13 @@ func TestGuardRailsReachEveryMember(t *testing.T) {
 	teams, _, _ = snapshotFrom(t, f, f.owner, "192.0.2.1")
 	if list, _ := teams[0]["forward_allow_list"].([]any); len(list) != 1 {
 		t.Fatalf("owner list while unrestricted: %v", teams[0])
+	}
+}
+
+func TestTeamPatchBodyIsCapped(t *testing.T) {
+	f := newTeamFixture(t)
+	huge := map[string]any{"forward_allow_list": []string{strings.Repeat("a", 100<<10) + ":22"}}
+	if code, out := f.patchTeam(f.owner, huge); code != http.StatusRequestEntityTooLarge || out["error"].(map[string]any)["code"] != "BODY_TOO_LARGE" {
+		t.Fatalf("huge body: %d", code)
 	}
 }

@@ -18,6 +18,9 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+// Far above the largest valid update (a name, the IP ranges and 50 forward rules).
+const teamPatchMaxBody = 64 << 10
+
 func userID(c *gin.Context) (uuid.UUID, bool) {
 	value, ok := c.Get("user_id")
 	if !ok {
@@ -67,7 +70,13 @@ func RegisterRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			RestrictForwards *bool     `json:"restrict_forwards"`
 			ForwardAllowList *[]string `json:"forward_allow_list"`
 		}
-		if err := c.ShouldBindJSON(&request); err != nil || (request.Name == nil && request.RequireTwoFactor == nil && request.AllowedIPs == nil &&
+		c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, teamPatchMaxBody)
+		bindErr := c.ShouldBindJSON(&request)
+		if _, ok := errors.AsType[*http.MaxBytesError](bindErr); ok {
+			auth.Error(c, http.StatusRequestEntityTooLarge, "BODY_TOO_LARGE", "team update exceeds 64 KiB")
+			return
+		}
+		if bindErr != nil || (request.Name == nil && request.RequireTwoFactor == nil && request.AllowedIPs == nil &&
 			request.KeysOnly == nil && request.RequireJumpHost == nil && request.BlockExport == nil && request.RestrictForwards == nil && request.ForwardAllowList == nil) {
 			auth.Error(c, http.StatusBadRequest, "VALIDATION_ERROR", "nothing to change")
 			return
@@ -178,13 +187,15 @@ func RegisterRoutes(protected *gin.RouterGroup, db *gorm.DB) {
 			}
 			if restrict != current.RestrictForwards || list != current.ForwardAllowList {
 				updates["restrict_forwards"], updates["forward_allow_list"] = restrict, list
-				if restrict || current.RestrictForwards {
-					detail := "forwards=off"
-					if restrict {
-						detail = fmt.Sprintf("forwards=%d", len(strings.FieldsFunc(list, func(r rune) bool { return r == '\n' })))
-					}
-					events = append(events, models.TeamAuditEvent{TeamID: teamID, ActorID: actor, Action: audit.PolicyChanged, Detail: detail})
+				entries := len(strings.FieldsFunc(list, func(r rune) bool { return r == '\n' }))
+				detail := fmt.Sprintf("forwards=%d", entries)
+				if !restrict && current.RestrictForwards {
+					detail = "forwards=off"
+				} else if !restrict {
+					// The saved list changed while the restriction stays lifted.
+					detail = fmt.Sprintf("forward_list=%d", entries)
 				}
+				events = append(events, models.TeamAuditEvent{TeamID: teamID, ActorID: actor, Action: audit.PolicyChanged, Detail: detail})
 			}
 			res := tx.Model(&models.Team{}).Where("id = ? AND deleted_at IS NULL", teamID).Updates(updates)
 			if res.Error != nil {
